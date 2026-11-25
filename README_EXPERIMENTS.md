@@ -143,3 +143,11 @@ Priority order:
 If the goal is simply “beat 42/87”, the most promising next three are:
 `plan-verify + strict`, `verify2 + strict + prompt-change`, and
 `plan-verify + strict + prompt-change`.
+
+## After the follow-up runs
+
+The last third-party dependency is still `requests`: `mini_code_cli/utils.py`
+prefers it when installed and `pyproject.toml` declares it, although the full
+stdlib `urllib` shim is already there for bare task images. Once the runs above
+are complete, make the shim the only HTTP path and drop `requests` from
+`pyproject.toml`, so mini-code installs with no runtime dependencies.
