@@ -115,6 +115,20 @@ class MiniCodeAgent(AgentAdapter):
         "swe-plan-verify-strict": dict(
             _SWE, flags=_SWE["flags"] + ["--plan", "--strict-verify"],
             plan_strategy="plan-verify"),
+        # Follow-ons from the lean plan-verify control: add the recovery and
+        # todo switches one at a time so their effect is attributable.
+        "swe-plan-verify-prompt-change": dict(
+            _SWE, flags=_SWE["flags"] + ["--plan", "--runtime-strategy",
+                                        "prompt-change"],
+            plan_strategy="plan-verify"),
+        "swe-plan-verify-prompt-change-strict": dict(
+            _SWE, flags=_SWE["flags"] + ["--plan", "--strict-verify",
+                                        "--runtime-strategy", "prompt-change"],
+            plan_strategy="plan-verify"),
+        "swe-plan-verify-strict-todos": dict(
+            _SWE, flags=_SWE["flags"] + ["--plan", "--strict-verify",
+                                        "--dynamic-todo-tracking"],
+            plan_strategy="plan-verify"),
         "swe-plan-verify2": dict(
             _SWE, flags=_SWE["flags"] + ["--plan"],
             plan_strategy="plan-verify2"),

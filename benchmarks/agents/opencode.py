@@ -81,7 +81,14 @@ class OpenCodeAgent(AgentAdapter):
                         "baseURL": f"{str(model.base_url).rstrip('/')}/v1",
                         "apiKey": "local-vllm",
                     },
-                    "models": {str(model.model): {}},
+                    # Make the reply budget explicit. OpenCode otherwise
+                    # assumes a 32k output limit for an unknown model; state it
+                    # so the comparison with mini-code (32,768) is documented.
+                    "models": {
+                        str(model.model): {
+                            "limit": {"context": 262_144, "output": 32_768},
+                        },
+                    },
                 },
             },
         }

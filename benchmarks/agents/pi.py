@@ -127,9 +127,14 @@ class PiAgent(AgentAdapter):
         entry["api"] = "openai-completions"
         entry["apiKey"] = "sk-no-key-required"
         entry.setdefault("models", [{"id": model.model, "name": model.model,
-                                     "input": ["text"], "contextWindow": 131072}])
+                                     "input": ["text"], "contextWindow": 200_000}])
         for spec in entry["models"]:
             spec["id"] = model.model
+            # Match mini-code's benchmark budget: 200k context and a 32k reply.
+            # Pi's model-registry default is 16k, which would make the baseline
+            # look worse for a reason unrelated to the agent.
+            spec["contextWindow"] = 200_000
+            spec["maxTokens"] = 32_768
         return {f"{container_setup.PREFIX}/pi-config/models.json":
                 json.dumps(document, indent=2) + "\n"}
 
