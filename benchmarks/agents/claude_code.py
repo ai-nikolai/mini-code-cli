@@ -110,12 +110,15 @@ class ClaudeCodeAgent(AgentAdapter):
             env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
             env["DISABLE_TELEMETRY"] = "1"
             env["DISABLE_ERROR_REPORTING"] = "1"
-            # The local endpoint's context window is 262144 tokens, but Claude
-            # Code assumes 200k while requesting a 32k reply. On long sessions
-            # that combination produced HTTP 400 "maximum context length is
-            # 262144 ... requested 32000 output". Cap the reply so input +
-            # output stays inside the server window.
-            env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = "16384"
+            # Match mini-code's benchmark budget: a 200k context window and a
+            # 32k reply. Claude Code otherwise assumes 200k but varies its
+            # output reservation; pin both so the baseline is comparable. The
+            # server's own window is 262144, so 200k input + 32k output still
+            # fits. (The old 16k cap worked around a 400 on sessions whose
+            # input had already grown past 230k; with the explicit 200k
+            # context limit that case is now bounded.)
+            env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = "200000"
+            env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = "32768"
         return env
 
     def preflight(self, model, require_binary=True):

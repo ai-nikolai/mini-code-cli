@@ -86,7 +86,7 @@ class OpenCodeAgent(AgentAdapter):
                     # so the comparison with mini-code (32,768) is documented.
                     "models": {
                         str(model.model): {
-                            "limit": {"context": 262_144, "output": 32_768},
+                            "limit": {"context": 200_000, "output": 32_768},
                         },
                     },
                 },

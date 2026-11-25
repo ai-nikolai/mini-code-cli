@@ -96,26 +96,30 @@ All `swe-*` presets also set: 200,000 max context tokens, 600 s tool timeout,
 
 ### Baselines
 
-| Agent | Setting | Score |
-|---|---|---:|
-| Pi | `all-tools` | **38/87** |
-| Claude Code | `bypass-permissions` | **35/87** |
-| OpenCode | `default` | **31/87** |
+| Agent | Setting | Score | Note |
+|---|---|---:|---|
+| Pi | `all-tools` | **38/87** | completed with Pi's 16k/131k defaults |
+| Claude Code | `bypass-permissions` | **35/87** | completed with a 16k cap |
+| OpenCode | `default` | **31/87** | completed at ~32k |
+| Pi `pi2` | `all-tools` | pending | 32k / 200k |
+| Claude Code `claude2` | `bypass-permissions` | pending | 32k / 200k |
+| OpenCode `opencode2` | `default` | pending | 32k / 200k |
 
 ## Response budgets (fairness note)
 
-| Agent | Reply budget | Context | Current run used |
-|---|---:|---:|---|
-| mini-code | **32,768** | 200,000 | 32k / 200k |
-| Pi | **32,768** (now) | 200,000 (now) | **16,384 / 131,072** (Pi's defaults) |
-| OpenCode | **~32,000** (OpenCode caps at 32k) | 262,144 | ~32k |
-| Claude Code | **16,384** | 200k assumed | 16k, capped to avoid vLLM 400s on long sessions |
+| Agent | Reply budget | Context | Completed run used | Follow-up runs |
+|---|---:|---:|---|---|
+| mini-code | **32,768** | 200,000 | 32k / 200k | same |
+| Pi | **32,768** | 200,000 | **16,384 / 131,072** (Pi defaults) | 32k / 200k |
+| OpenCode | **~32,000** (OpenCode caps at 32k) | 200,000 | ~32k / server default | 32k / 200k |
+| Claude Code | **32,768** | 200,000 | **16,384 / 200k** | 32k / 200k |
 
 So the completed Pi baseline was run with **half** mini-code's reply budget and a
-smaller context; the completed Claude baseline also used 16k. The adapters now
-pin Pi to 32,768 / 200,000 and make OpenCode's 32k output limit explicit.
-Claude stays at 16,384 because raising it to 32k makes long sessions exceed the
-server's 262,144-token window; report it explicitly when quoting Claude numbers.
+smaller context, and the completed Claude baseline used 16k. The follow-up
+baseline reruns (`pi2`, `claude2`, `opencode2`) use the same 32k reply and 200k
+context as mini-code. Claude now sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS=200000`
+and `CLAUDE_CODE_MAX_OUTPUT_TOKENS=32768`; its completed run still used 16k, so
+quote the old and new budgets separately.
 
 ## Follow-on runs from plan-verify
 

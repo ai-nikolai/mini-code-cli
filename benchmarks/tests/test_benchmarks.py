@@ -287,8 +287,9 @@ class OtherAdapterTests(unittest.TestCase):
         # no egress from a compute node: those failures look like auth errors
         self.assertEqual(env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1")
         self.assertEqual(env["DISABLE_TELEMETRY"], "1")
-        # Keep input + output inside the 262144-token server window.
-        self.assertEqual(env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "16384")
+        # Match mini-code's benchmark budget: 200k context, 32k reply.
+        self.assertEqual(env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "200000")
+        self.assertEqual(env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "32768")
 
     def test_claude_code_leaves_the_public_api_alone(self):
         adapter = get_adapter(AgentSpec(name="claude-code"))
