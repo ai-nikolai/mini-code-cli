@@ -2,8 +2,9 @@
 
 This is the map for the Terminal-Bench 2.1 / SWE-bench setting matrix in
 `benchmarks/agents/mini_code.py` and `experiments/settings-runs/`. It explains
-what each `swe-*` preset means, what the current runs scored, and which
-follow-ups are still missing.
+what each `swe-*` preset means and what the current runs scored. The full
+effect sizes, task-flip counts and significance tests are in
+**[`README_EXPERIMENT_ABLATIONS.md`](README_EXPERIMENT_ABLATIONS.md)**.
 
 ## Bottom line
 
