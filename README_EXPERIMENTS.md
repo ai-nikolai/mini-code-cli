@@ -9,13 +9,22 @@ follow-ups are still missing.
 
 - The shared CLI/harness fixes lifted the old plan-verify control from **36/87**
   to **42/87**; that gain is not caused by the planning knob.
-- `plan-verify2` alone is **not** better (**32/87**). `plan-verify2 + strict`
-  is **slightly better in general**: 35/71 = 49.3% so far vs 42/87 = 48.3%
-  for plan-verify, with ~41–42/87 projected.
-- `dynamic-todo-tracking` costs turns and timeouts: `verify2+strict+todos` is
-  **32/87**.
-- `runtime-strategy prompt-change` recovers most of that loss:
-  `verify2+strict+todos+prompt-change` is **39/87**.
+- `plan-verify2 + strict` is the best setting: **43/87**. It edges out plain
+  `plan-verify` (**42/87**) and confirms that verify2 is slightly better in
+  general — but only with strict verification, not on its own.
+- `plan-verify2` alone is **32/87**; `plan-verify + strict` is **35/87**, so
+  strict is not a universal win. The useful interaction is
+  **verify2 + strict**.
+- `dynamic-todo-tracking` is inconsistent: it helps verify2 alone
+  (**37/87** vs 32), but costs a lot on top of verify2+strict
+  (**32/87** vs 43).
+- `runtime-strategy prompt-change` does not beat the best setting:
+  **35/87** on verify2, **39/87** on verify2+strict, **32–35/87** on
+  plan-verify variants.
+- `--allow-nudge` gives **40/87** on both plan-verify and the all-modifier
+  setting, but still trails verify2+strict.
+- The aligned baselines score **Claude 38/87**, **OpenCode 36/87**,
+  **Pi 34/87**.
 - For general use, prefer **`plan-verify2` + `--strict-verify`**. Keep plain
   `plan-verify` as the lean fallback when the native task timeout is tight.
 
@@ -81,29 +90,44 @@ All `swe-*` presets also set: 200,000 max context tokens, 600 s tool timeout,
 
 ## Current run matrix (Terminal-Bench 2.1, 87 tasks)
 
-| # | Config | Setting | Score | Status |
-|---|---|---|---:|---|
-| 00 | `plan-verify-control` | `swe-plan-verify` | **42/87** | complete |
-| 01 | `verify2` | `swe-plan-verify2` | **32/87** | complete |
-| 02 | `verify-strict` | `swe-plan-verify-strict` | — | **not run** |
-| 03 | `verify2-strict` | `swe-plan-verify2-strict` | **35/71** | partial; resume job `1744767` pending |
-| 04 | `verify2-todos` | `swe-plan-verify2-todos` | — | **not run** |
-| 05 | `verify2-strict-todos` | `swe-plan-verify2-strict-todos` | **32/87** | complete |
-| 06 | `verify2-prompt-change` | `swe-plan-verify2-prompt-change` | — | **not run** |
-| 07 | `verify2-prompt-change-strict` | `swe-plan-verify2-prompt-change-strict` | — | **not run** |
-| 08 | `verify2-prompt-change-strict-todos` | `swe-plan-verify2-prompt-change-strict-todos` | **39/87** | complete |
-| 09 | `verify2-prompt-change-strict-todos-nudge` | `...-nudge` | — | **not run** |
+All rows are complete unless marked otherwise.
+
+| # | Config | Setting | Score | Errors |
+|---|---|---|---:|---:|
+| **03** | **`verify2-strict`** | **`swe-plan-verify2-strict`** | **43/87** | 31 |
+| 00 | `plan-verify-control` | `swe-plan-verify` | **42/87** | 31 |
+| 09 | `verify2-prompt-change-strict-todos-nudge` | `...-nudge` | **40/87** | 36 |
+| 13 | `verify-nudge` | `swe-plan-verify-nudge` | **40/87** | 32 |
+| 07 | `verify2-prompt-change-strict` | `swe-plan-verify2-prompt-change-strict` | **39/87** | 30 |
+| 08 | `verify2-prompt-change-strict-todos` | `swe-plan-verify2-prompt-change-strict-todos` | **39/87** | 33 |
+| 04 | `verify2-todos` | `swe-plan-verify2-todos` | **37/87** | 36 |
+| 02 | `verify-strict` | `swe-plan-verify-strict` | **35/87** | 39 |
+| 06 | `verify2-prompt-change` | `swe-plan-verify2-prompt-change` | **35/87** | 33 |
+| 11 | `verify-prompt-change-strict` | `swe-plan-verify-prompt-change-strict` | **35/87** | 37 |
+| 12 | `verify-strict-todos` | `swe-plan-verify-strict-todos` | **34/87** | 33 |
+| 01 | `verify2` | `swe-plan-verify2` | **32/87** | 33 |
+| 05 | `verify2-strict-todos` | `swe-plan-verify2-strict-todos` | **32/87** | 38 |
+| 10 | `verify-prompt-change` | `swe-plan-verify-prompt-change` | **32/87** | 37 |
+| 14 | `compaction-plan-verify` | `swe-compaction-predict-files-plan-verify` | **28/87** | 40 |
 
 ### Baselines
 
-| Agent | Setting | Score | Note |
-|---|---|---:|---|
-| Pi | `all-tools` | **38/87** | completed with Pi's 16k/131k defaults |
-| Claude Code | `bypass-permissions` | **35/87** | completed with a 16k cap |
-| OpenCode | `default` | **31/87** | completed at ~32k |
-| Pi `pi2` | `all-tools` | pending | 32k / 200k |
-| Claude Code `claude2` | `bypass-permissions` | pending | 32k / 200k |
-| OpenCode `opencode2` | `default` | pending | 32k / 200k |
+| Agent | Setting | Old run | Aligned run (32k/200k) |
+|---|---|---:|---:|
+| Pi | `all-tools` | 38/87 (16k/131k) | **34/87** |
+| Claude Code | `bypass-permissions` | 35/87 (16k) | **38/87** |
+| OpenCode | `default` | 31/87 (~32k) | **36/87** |
+
+### Reading the result
+
+- `verify2 + strict` is the best measured setting at **43/87**.
+- `plan-verify` control is a close second at **42/87**.
+- The nudge variants reach **40/87**, but do not beat verify2+strict.
+- `dynamic todos` and `prompt-change` do not improve the best setting; their
+  effects depend strongly on which strategy they are combined with.
+- The compaction combination is the worst cell (**28/87**).
+- With aligned budgets, Claude Code (**38**) and OpenCode (**36**) improve;
+  Pi drops from 38 to 34.
 
 ## Response budgets (fairness note)
 
@@ -121,28 +145,31 @@ context as mini-code. Claude now sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS=200000`
 and `CLAUDE_CODE_MAX_OUTPUT_TOKENS=32768`; its completed run still used 16k, so
 quote the old and new budgets separately.
 
-## Follow-on runs from plan-verify
+## What the follow-ups showed
 
-Priority order:
+The follow-up matrix is complete:
 
-1. **`swe-plan-verify-strict`** (run 02) — the missing cell. Does strict
-   verification help the lean strategy as much as it helped verify2?
-2. **`swe-plan-verify2-prompt-change`** (06) and
-   **`swe-plan-verify2-prompt-change-strict`** (07) — isolate prompt-change
-   from the todos penalty.
-3. Add **`swe-plan-verify-prompt-change`** and
-   **`swe-plan-verify-prompt-change-strict`** — the same recovery switch on the
-   lean strategy.
-4. **`swe-plan-verify-nudge`** — under the new 32k budget, does the truncation
-   nudge still matter?
-5. **`swe-plan-verify-strict-todos`** — check whether todos hurt plan-verify as
-   much as they hurt verify2.
-6. **`swe-compaction-predict-files-plan-verify`** — retest the old best
-   compaction combination under the new context budget.
+| Follow-up | Score | Verdict |
+|---|---:|---|
+| `plan-verify + strict` | 35/87 | strict does **not** help the lean strategy |
+| `verify2 + prompt-change` | 35/87 | recovery alone is worse than verify2+strict |
+| `verify2 + prompt-change + strict` | 39/87 | still below 43 |
+| `plan-verify + prompt-change` | 32/87 | worse than control |
+| `plan-verify + prompt-change + strict` | 35/87 | worse than control |
+| `plan-verify + nudge` | 40/87 | nudge helps, but not enough |
+| all modifiers + nudge | 40/87 | +1 over the same cell without nudge |
+| `plan-verify + strict + todos` | 34/87 | todos hurt again |
+| `predict-files + plan-verify` | 28/87 | compaction is the wrong lever here |
 
-If the goal is simply “beat 42/87”, the most promising next three are:
-`plan-verify + strict`, `verify2 + strict + prompt-change`, and
-`plan-verify + strict + prompt-change`.
+If we keep going, the clean next experiments are:
+
+1. **`verify2 + strict + nudge`** — the nudge is the only modifier that came
+   close to the best cell and has not been tested on it.
+2. **Rerun `verify2 + strict` and `plan-verify`** — 43 vs 42 is one task; a
+   second seed would tell us whether the ordering is real.
+3. **Output-budget ablation** — 16k vs 32k vs 64k on `verify2 + strict`, now
+   that the baseline harness pins 32k.
+4. **Context-budget ablation** — 131k vs 200k on the same setting.
 
 ## After the follow-up runs
 
