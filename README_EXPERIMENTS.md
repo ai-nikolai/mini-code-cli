@@ -171,10 +171,11 @@ If we keep going, the clean next experiments are:
    that the baseline harness pins 32k.
 4. **Context-budget ablation** — 131k vs 200k on the same setting.
 
-## After the follow-up runs
+## Stdlib-only HTTP
 
-The last third-party dependency is still `requests`: `mini_code_cli/utils.py`
-prefers it when installed and `pyproject.toml` declares it, although the full
-stdlib `urllib` shim is already there for bare task images. Once the runs above
-are complete, make the shim the only HTTP path and drop `requests` from
-`pyproject.toml`, so mini-code installs with no runtime dependencies.
+The last third-party dependency has been removed. `mini_code_cli/utils.py` now
+uses the `urllib` shim unconditionally, and `pyproject.toml` declares no runtime
+dependencies. The shim keeps the small requests-compatible surface the module
+uses (`get`, `post`, `exceptions.RequestException`, `status_code`, `text`,
+`json()`, `raise_for_status()`), so mini-code installs and runs with only the
+standard library.
