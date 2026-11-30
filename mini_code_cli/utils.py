@@ -1,83 +1,79 @@
 import json
 import time
 
-try:  # The only third-party import in the package.
-    import requests
-except ModuleNotFoundError:  # pragma: no cover - bare images (Terminal-Bench)
-    # A benchmark task image is free-form: it may ship python3 without pip and
-    # without `requests` (the first real Terminal-Bench trial died with
-    # "No module named 'requests'", and `python3 -m pip` is not even there to
-    # fix it). Everything this module uses from `requests` is a thin layer over
-    # urllib, so fall back to a shim with the same surface -- `get`, `post`,
-    # `exceptions.RequestException` and a response object with `status_code`,
-    # `text`, `json()` and `raise_for_status()` -- and no code below changes.
-    import socket
-    import urllib.error
-    import urllib.request
+#: The HTTP client is a stdlib-only ``urllib`` shim. It mirrors the small
+#: slice of the ``requests`` API this module uses -- ``get``, ``post``,
+#: ``exceptions.RequestException`` and a response object with ``status_code``,
+#: ``text``, ``json()`` and ``raise_for_status()`` -- so mini-code has no
+#: required third-party dependency. It started as the fallback for bare
+#: benchmark images; it is now the only path.
+import socket
+import urllib.error
+import urllib.request
 
-    class RequestException(Exception):
-        """Stand-in for ``requests.exceptions.RequestException``."""
+class RequestException(Exception):
+    """Stand-in for ``requests.exceptions.RequestException``."""
 
-    class _Response:
-        """The slice of ``requests.Response`` this module relies on."""
+class _Response:
+    """The slice of ``requests.Response`` this module relies on."""
 
-        def __init__(self, status_code, body):
-            self.status_code = status_code
-            self._body = body
+    def __init__(self, status_code, body):
+        self.status_code = status_code
+        self._body = body
 
-        @property
-        def text(self):
-            return self._body.decode("utf-8", "replace")
+    @property
+    def text(self):
+        return self._body.decode("utf-8", "replace")
 
-        def json(self):
-            return json.loads(self.text)
+    def json(self):
+        return json.loads(self.text)
 
-        def raise_for_status(self):
-            if self.status_code >= 400:
-                raise RequestException(
-                    f"{self.status_code} error for {self.url}")
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RequestException(
+                f"{self.status_code} error for {self.url}")
 
-    def _request(method, url, headers=None, payload=None, timeout=None):
-        data = None
-        prepared_headers = dict(headers or {})
-        if payload is not None:
-            # NB: keep this parameter off the name `json` -- that would shadow
-            # the module imported at the top of this file.
-            data = json.dumps(payload).encode("utf-8")
-            prepared_headers.setdefault("Content-Type", "application/json")
-        request = urllib.request.Request(url, data=data,
-                                         headers=prepared_headers, method=method)
-        try:
-            with urllib.request.urlopen(request, timeout=timeout) as handle:
-                response = _Response(handle.status, handle.read())
-        except urllib.error.HTTPError as error:
-            # An HTTP status is a *response*, not a transport failure: the caller
-            # reports the body, so hand back what the server said.
-            body = error.read() if hasattr(error, "read") else b""
-            response = _Response(error.code, body)
-        except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as error:
-            raise RequestException(str(error)) from error
-        response.url = url
-        return response
+def _request(method, url, headers=None, payload=None, timeout=None):
+    data = None
+    prepared_headers = dict(headers or {})
+    if payload is not None:
+        # NB: keep this parameter off the name `json` -- that would shadow
+        # the module imported at the top of this file.
+        data = json.dumps(payload).encode("utf-8")
+        prepared_headers.setdefault("Content-Type", "application/json")
+    request = urllib.request.Request(url, data=data,
+                                     headers=prepared_headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as handle:
+            response = _Response(handle.status, handle.read())
+    except urllib.error.HTTPError as error:
+        # An HTTP status is a *response*, not a transport failure: the caller
+        # reports the body, so hand back what the server said.
+        body = error.read() if hasattr(error, "read") else b""
+        response = _Response(error.code, body)
+    except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as error:
+        raise RequestException(str(error)) from error
+    response.url = url
+    return response
 
-    class _Exceptions:
-        RequestException = RequestException
+class _Exceptions:
+    RequestException = RequestException
 
-    class _RequestsShim:
-        """Namespace mirroring the parts of `requests` used in this module."""
+class _RequestsShim:
+    """Namespace mirroring the parts of `requests` used in this module."""
 
-        exceptions = _Exceptions
+    exceptions = _Exceptions
 
-        @staticmethod
-        def get(url, headers=None, timeout=None):
-            return _request("GET", url, headers=headers, timeout=timeout)
+    @staticmethod
+    def get(url, headers=None, timeout=None):
+        return _request("GET", url, headers=headers, timeout=timeout)
 
-        @staticmethod
-        def post(url, headers=None, json=None, timeout=None):
-            return _request("POST", url, headers=headers, payload=json,
-                            timeout=timeout)
+    @staticmethod
+    def post(url, headers=None, json=None, timeout=None):
+        return _request("POST", url, headers=headers, payload=json,
+                        timeout=timeout)
 
-    requests = _RequestsShim
+requests = _RequestsShim
 
 
 from . import media

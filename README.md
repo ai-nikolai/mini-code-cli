@@ -29,7 +29,7 @@ pip3 install mini-code-cli
 ```
 
 - **PyPI:** <https://pypi.org/project/mini-code-cli/>
-- **Python:** `>= 3.10` &nbsp;·&nbsp; **runtime dependency:** `requests` only
+- **Python:** `>= 3.10` &nbsp;·&nbsp; **runtime dependencies:** none (stdlib only)
 - **From source / contributing:** see [docs/README_DEV.md](docs/README_DEV.md)
 
 ## Quick start
