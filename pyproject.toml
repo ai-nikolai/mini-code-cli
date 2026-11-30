@@ -5,9 +5,7 @@ version = "0.3.0.0"
 description = "Mini Coding Agent. Allows you to easily experiment with a small coding agent."
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = [
-    "requests>=2.31,<3"
-]
+dependencies = []
 authors = [
     {name = "Nikolai Rozanov", email = "nikolai.rozanov@gmail.com"},
 ]

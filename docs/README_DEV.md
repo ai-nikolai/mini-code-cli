@@ -25,7 +25,7 @@ cd mini-code-cli
 python3 -m venv .venv
 source .venv/bin/activate
 
-# editable install (the only runtime dependency is `requests`)
+# editable install (no runtime dependencies; stdlib only)
 pip install -e .
 
 mini-code --help

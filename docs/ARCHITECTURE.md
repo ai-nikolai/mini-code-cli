@@ -42,7 +42,7 @@ suite.
 | `tui.py` | The opt-in fixed-screen renderer (`TuiConsole`): dashboard, core conversation, scrolling viewport, questions, input box, diff redraw and the key protocol handling. Shares styling/helpers with `ui.py`. |
 | `tokens.py` | Token accounting: `estimate_messages_tokens`, `project_input_tokens` (the projection that drives compaction) and `accumulate_usage`. Stdlib only, no I/O, so the budget maths is unit-testable. |
 | `skills.py` | The optional skills feature (`--skills`): the `.mini` directory of `skill.md` files, the `SKILLS.md` summary, and the `list_skills` / `read_skill` / `create_skill` / `run_skill` tools. Script execution stays inside the skill directory and is never run through a shell. |
-| `utils.py` | `call_openai_server` (the one place we touch `requests`) and `determine_vllm_model`. |
+| `utils.py` | `call_openai_server` (the one place we make HTTP calls, via stdlib `urllib`) and `determine_vllm_model`. |
 | `subagents/` | The pluggable sub-agent framework (see §2). |
 
 ### Conversation state on disk
