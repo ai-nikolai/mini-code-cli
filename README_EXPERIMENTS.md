@@ -172,6 +172,10 @@ If we keep going, the clean next experiments are:
    that the baseline harness pins 32k.
 4. **Context-budget ablation** — 131k vs 200k on the same setting.
 
+The 3-seed replication study (8 settings, existing run + 2 new runs each) is
+prepared in **[`README_EXPERIMENT_REPLICAS.md`](README_EXPERIMENT_REPLICAS.md)**.
+It is not submitted while the cluster is down.
+
 ## Stdlib-only HTTP
 
 The last third-party dependency has been removed. `mini_code_cli/utils.py` now
