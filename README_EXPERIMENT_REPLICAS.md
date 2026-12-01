@@ -54,8 +54,11 @@ It should print 16 `sbatch` commands and submit nothing.
 
 ## Run (when the cluster is back)
 
+This is **phase 1** in [`README_RUN_PLAN.md`](README_RUN_PLAN.md):
+
 ```bash
-SUBMIT=1 bash experiments/settings-runs/submit_replicas.sh
+bash experiments/settings-runs/run_plan.sh phase1
+SUBMIT=1 bash experiments/settings-runs/run_plan.sh phase1
 ```
 
 Each job writes to:

@@ -98,10 +98,14 @@ the prepared ablation jobs.
 
 ## Submit
 
+This is **phase 2** in [`README_RUN_PLAN.md`](README_RUN_PLAN.md), after the TB
+seed replication has finished.
+
 ### 1. Prepare the SIFs
 
 ```bash
-sbatch experiments/slurm/swe-lite-prepare-sifs.sh
+bash experiments/settings-runs/run_plan.sh phase2-sifs
+SUBMIT=1 bash experiments/settings-runs/run_plan.sh phase2-sifs
 ```
 
 It is a CPU job on `small`; no GPU. When it finishes:
@@ -118,17 +122,9 @@ or interrupted pull can be submitted again.
 
 ### 2. Submit the four agent jobs
 
-Dry-run:
-
 ```bash
-bash experiments/settings-runs/submit_swe_lite_full.sh
-# 4 sbatch commands, nothing submitted
-```
-
-Submit when the SIF cache is complete:
-
-```bash
-SUBMIT=1 bash experiments/settings-runs/submit_swe_lite_full.sh
+bash experiments/settings-runs/run_plan.sh phase2-runs
+SUBMIT=1 bash experiments/settings-runs/run_plan.sh phase2-runs
 ```
 
 Monitor:

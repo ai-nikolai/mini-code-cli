@@ -62,23 +62,23 @@ Each prints its `sbatch` commands and submits nothing.
 
 ## Submit
 
-When the cluster is back:
+These are **phase 3** in [`README_RUN_PLAN.md`](README_RUN_PLAN.md): run them
+after the TB seed replication and the SWE-bench Lite campaign have finished.
+
+```bash
+SUBMIT=1 bash experiments/settings-runs/run_plan.sh phase3
+```
+
+Or individually:
 
 ```bash
 SUBMIT=1 bash experiments/settings-runs/complete_ablations_1.sh
 SUBMIT=1 bash experiments/settings-runs/complete_ablations_2.sh
 ```
 
-Or submit all prepared work — the 16 seed runs, set 1 and set 2 — together:
-
-```bash
-SUBMIT=1 bash experiments/settings-runs/submit_prepared_campaigns.sh
-```
-
-That is **23 new jobs**:
+That is **7 jobs**:
 
 ```text
-3-seed replication   16
 complete_ablations_1  4
 complete_ablations_2  3
 ```
@@ -118,7 +118,7 @@ It prints both tables. Missing runs show `—`.
 - Generator: `experiments/settings-runs/make_complete_ablation_configs.py`
 - Launchers: `experiments/settings-runs/complete_ablations_1.sh`,
   `experiments/settings-runs/complete_ablations_2.sh`
-- Combined launcher: `experiments/settings-runs/submit_prepared_campaigns.sh`
+- Phase coordinator: `experiments/settings-runs/run_plan.sh` (`phase3`)
 - Summariser: `experiments/settings-runs/summarize_complete_ablations.py`
 - Presets: `benchmarks/agents/mini_code.py`
 - Job script: `experiments/slurm/mini-settings-run.sh`

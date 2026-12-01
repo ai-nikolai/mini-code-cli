@@ -6,6 +6,9 @@ what each `swe-*` preset means and what the current runs scored. The full
 effect sizes, task-flip counts and significance tests are in
 **[`README_EXPERIMENT_ABLATIONS.md`](README_EXPERIMENT_ABLATIONS.md)**.
 
+The post-upgrade run order — TB seeds, then SWE-bench Lite SIFs/runs, then the
+extra ablations — is in **[`README_RUN_PLAN.md`](README_RUN_PLAN.md)**.
+
 ## Bottom line
 
 - The shared CLI/harness fixes lifted the old plan-verify control from **36/87**
