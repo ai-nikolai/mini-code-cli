@@ -7,7 +7,9 @@ effect sizes, task-flip counts and significance tests are in
 **[`README_EXPERIMENT_ABLATIONS.md`](README_EXPERIMENT_ABLATIONS.md)**.
 
 The post-upgrade run order — TB seeds, then SWE-bench Lite SIFs/runs, then the
-extra ablations — is in **[`README_RUN_PLAN.md`](README_RUN_PLAN.md)**.
+extra ablations, then the minimal multi-model set — is in
+**[`README_RUN_PLAN.md`](README_RUN_PLAN.md)**. The multi-model details are in
+**[`README_EXPERIMENT_MULTIMODEL.md`](README_EXPERIMENT_MULTIMODEL.md)**.
 
 ## Bottom line
 
