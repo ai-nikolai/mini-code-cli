@@ -18,51 +18,69 @@ drops) for four agents, one job each:
 Budgets are the aligned ones: 32,768 reply tokens, 200,000 context. The
 mini-code package is the checkout's `mini_code_cli`.
 
-Each job:
+Each agent job:
 
 ```text
-1x H200, 16 CPUs, 512G RAM, 800G node-local scratch, 72h
+1× H200, 16 CPUs, 512G RAM, 400G node-local scratch, 48h
 ```
 
-The 800G scratch is deliberate; see the quota section below.
+The scratch now only holds trial workspaces and Apptainer temp; the 300 SIFs are
+prebuilt once on home.
+
+## Two phases
+
+### Phase 1 — prepare all 300 SIFs (one CPU job)
+
+```text
+job: experiments/slurm/swe-lite-prepare-sifs.sh
+1× 8 CPUs, 64G RAM, 48h, small partition
+writes: benchmarks/runs/_cache/swe-sif/swe-*.sif
+```
+
+This deliberately puts about **385 GB** of SWE-bench Lite SIFs in the home
+cache. The four agent jobs then reuse that cache instead of pulling 300 images
+each.
+
+### Phase 2 — four agent jobs
+
+Each job checks that the home cache has **300 `swe-*.sif` files** before it
+starts. If the count is lower, it exits and tells you to run the preparation
+job. Trial workspaces and Apptainer temp go to `$SLURM_TMPDIR`; only summaries,
+metrics, predictions and patches are copied to `results/`.
 
 ## Storage and quota
 
-Current home usage was reported as:
+Current home usage:
 
 ```text
 /hx2-weka/home/nr1713   752.37 GB used   1.00 TB soft   10.00 TB hard   (75%)
 ```
 
-Measured SWE-bench sizes from the existing five-instance runs:
+Measured SWE-bench sizes:
 
 ```text
 SWE SIFs:    ~1.3 GB per instance  -> ~385 GB for the full Lite split
-Trial data:  ~0.7 GB per trial      -> ~210 GB per agent if kept
+Trial data:  ~0.7 GB per trial      -> ~210 GB per agent (kept on scratch)
 ```
 
-So the full run can add roughly **0.6–1.5 TB** depending on what is kept and
-whether SIFs are cached on home. That would cross the 1 TB soft limit but stay
-far below the 10 TB hard limit; the 14-day grace period would be enough to
-prune it.
+The prepared SIF cache intentionally crosses the soft limit:
 
-Recommendation: **do not put the SIFs or testbeds on home.** The prepared
-launcher uses node-local scratch:
+```text
+752 GB + 385 GB ≈ 1.14 TB
+```
 
-- SIF cache: `$SLURM_TMPDIR/swe-sif`
-- Apptainer temp/cache: `$SLURM_TMPDIR/apptainer-*`
-- trials/results: `$SLURM_TMPDIR/results`
-- only summaries, metrics, predictions and patches are copied back to
-  `results/<run-id>`.
+That is about **140 GB over the 1 TB soft limit**, but far below the **10 TB hard
+limit** and well inside the 14-day grace period. The trial workspaces stay on
+scratch, so the home tree does not grow by another few hundred GB.
 
-With this layout, home grows by a few GB at most, and the 1 TB soft limit is not
-at risk. The launcher refuses to start unless the scratch has at least 600 GiB
-free.
+After the campaign, free the SIF cache to return below soft:
 
-If you deliberately want a shared home cache instead, expect roughly **+385 GB**
-for SIFs, which is ~1.14 TB total: over soft by ~140 GB, well under hard. That is
-acceptable for a short campaign with cleanup, but it is unnecessary while the
-scratch path is available.
+```bash
+MODE=after-swe DRY_RUN=0 CONFIRM=yes \
+    benchmarks/scripts/prune_benchmark_storage.sh
+```
+
+That removes the `swe-*.sif` files but keeps summaries, predictions and patches.
 
 ## Before submitting
 
@@ -80,6 +98,26 @@ the prepared ablation jobs.
 
 ## Submit
 
+### 1. Prepare the SIFs
+
+```bash
+sbatch experiments/slurm/swe-lite-prepare-sifs.sh
+```
+
+It is a CPU job on `small`; no GPU. When it finishes:
+
+```bash
+find benchmarks/runs/_cache/swe-sif -maxdepth 1 -name 'swe-*.sif' | wc -l
+# 300
+du -sh benchmarks/runs/_cache/swe-sif
+# ~385G
+```
+
+The prep job is resumable: it skips SIFs that are already present, so a failed
+or interrupted pull can be submitted again.
+
+### 2. Submit the four agent jobs
+
 Dry-run:
 
 ```bash
@@ -87,7 +125,7 @@ bash experiments/settings-runs/submit_swe_lite_full.sh
 # 4 sbatch commands, nothing submitted
 ```
 
-Submit when the cluster is back:
+Submit when the SIF cache is complete:
 
 ```bash
 SUBMIT=1 bash experiments/settings-runs/submit_swe_lite_full.sh
@@ -118,33 +156,31 @@ results/swe-lite-full-opencode/
 
 ## After the run
 
-Summaries and predictions are already copied back. To free the SIF cache and
-any testbeds that may still be on home from older runs:
+Summaries, predictions and patches are already copied back. Free the home SIF
+cache (and any old testbeds) to return below the soft quota:
 
 ```bash
-MODE=light DRY_RUN=0 CONFIRM=yes benchmarks/scripts/prune_benchmark_storage.sh
-```
-
-If the SWE SIFs were cached on home rather than scratch:
-
-```bash
-MODE=after-swe DRY_RUN=0 CONFIRM=yes benchmarks/scripts/prune_benchmark_storage.sh
+MODE=after-swe DRY_RUN=0 CONFIRM=yes \
+    benchmarks/scripts/prune_benchmark_storage.sh
+MODE=light DRY_RUN=0 CONFIRM=yes \
+    benchmarks/scripts/prune_benchmark_storage.sh
 ```
 
 ## Files
 
 - Template: `experiments/settings-runs/swe_lite_full_aligned.json`
-- Job: `experiments/slurm/swe-lite-full-agent.sh`
+- SIF preparation job: `experiments/slurm/swe-lite-prepare-sifs.sh`
+- Agent job: `experiments/slurm/swe-lite-full-agent.sh`
 - Submit: `experiments/settings-runs/submit_swe_lite_full.sh`
 - Prune: `benchmarks/scripts/prune_benchmark_storage.sh`
 
 ## Caveats
 
-- The dataset and images are pulled at job start; the first minutes are image
-  preparation, not agent time.
-- `max_workers: 1` matches the earlier SWE runs. Four agents × 300 instances is
-  a long campaign; the 72h walltime is deliberate. If an agent finishes early,
-  its job exits and frees the node.
+- Phase 1 pulls the dataset and all 300 images once. The four agent jobs then
+  start from the prebuilt cache.
+- The agent jobs refuse to start unless the cache has 300 `swe-*.sif` files.
+- `max_workers: 1` matches the earlier SWE runs. The walltime is 48h per agent;
+  if an agent finishes early, its job exits and frees the node.
 - The cluster upgrade may change the scratch/GRES configuration; check that
-  `--gres=scratch:800g` is still accepted before submitting.
+  `--gres=scratch:400g` is still accepted before submitting.
 - These are full 300-instance runs, not the five-instance smoke set.
