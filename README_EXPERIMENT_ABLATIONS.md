@@ -120,6 +120,33 @@ the CSV excludes them, so use `resolved/87` for comparison.
 | 10 | `plan-verify + prompt-change` | 32/87 | 37 | 941 |
 | 14 | `predict-files + plan-verify` | 28/87 | 40 | 880 |
 
+### Factorial view
+
+`PV` = `plan-verify`, `V2` = `plan-verify2`. `pc` = `prompt-change`.
+Every row is a single seed.
+
+| Run | Strategy | Strict | Todos | pc | Nudge | Compaction | Score |
+|---|---|---|---|---|---|---|---:|
+| 00 | PV | no | no | no | no | summarise | 42 |
+| 01 | V2 | no | no | no | no | summarise | 32 |
+| 02 | PV | yes | no | no | no | summarise | 35 |
+| 03 | V2 | yes | no | no | no | summarise | **43** |
+| 04 | V2 | no | yes | no | no | summarise | 37 |
+| 05 | V2 | yes | yes | no | no | summarise | 32 |
+| 06 | V2 | no | no | yes | no | summarise | 35 |
+| 07 | V2 | yes | no | yes | no | summarise | 39 |
+| 08 | V2 | yes | yes | yes | no | summarise | 39 |
+| 09 | V2 | yes | yes | yes | yes | summarise | 40 |
+| 10 | PV | no | no | yes | no | summarise | 32 |
+| 11 | PV | yes | no | yes | no | summarise | 35 |
+| 12 | PV | yes | yes | no | no | summarise | 34 |
+| 13 | PV | no | no | no | yes | summarise | 40 |
+| 14 | PV | no | no | no | no | predict-files | 28 |
+
+Coverage: **12 of 16** core cells of the 2⁴ strategy × strict × todos × pc
+grid, and **14 of 32** once nudge is included. Run 14 is a compaction variant
+of run 00, so it does not add a core-factor cell.
+
 ## Baselines and budget alignment
 
 | Agent | Old run | Aligned run (32k/200k) | Change |
@@ -165,6 +192,88 @@ Not established:
 - prompt-change anywhere;
 - nudge anywhere;
 - the baseline budget changes.
+
+## Missing cells for a complete story
+
+The current matrix is enough to show the main interaction, but not enough to
+attribute every effect. Priorities:
+
+| Priority | Gap | Missing runs |
+|---|---|---:|
+| 1 | Complete the 2⁴ strategy × strict × todos × pc grid | 4 |
+| 1 | Complete nudge × strategy × strict | 3 |
+| 2 | Attribute the old-vs-new gain to reply/context budgets | 3 |
+| 3 | Compare the other planning strategies | 4 |
+| 4 | Compaction, recovery levels and nudge limits | 5 |
+| 5 | Three-seed replication (prepared separately) | 16 new |
+
+### 1. Complete the 2⁴ grid — 4 runs
+
+| Missing cell | Why |
+|---|---|
+| `plan-verify + todos` | Completes todos × strategy × strict; we only have the strict side for plan-verify. |
+| `plan-verify + todos + prompt-change` | Completes todos × pc for plan-verify. |
+| `plan-verify + strict + todos + prompt-change` | The plan-verify counterpart of run 08. |
+| `verify2 + todos + prompt-change` | Completes todos × pc for verify2. |
+
+With these four, every strategy × strict × todos × prompt-change combination is
+measured once.
+
+### 2. Complete nudge × strategy × strict — 3 runs
+
+`plan-verify + nudge` exists (13). Missing:
+
+| Missing cell | Why |
+|---|---|
+| **`verify2 + strict + nudge`** | The top follow-up: the only modifier not tested on the best cell. |
+| `verify2 + nudge` | Completes the verify2 nudge side. |
+| `plan-verify + strict + nudge` | Completes the plan-verify strict nudge side. |
+
+The all-modifier + nudge cell (09) exists but cannot separate the nudge effect
+from todos + prompt-change.
+
+### 3. Budget attribution — 3 runs
+
+The old control (36/87) used 8k/131k and the new control (42/87) uses 32k/200k,
+but many other things changed too. A clean 2×2 on the same CLI needs:
+
+| Reply \ Context | 131k | 200k |
+|---|---:|---:|
+| 8k | **missing** | **missing** |
+| 32k | **missing** | existing (00/03) |
+
+Run the three missing cells on `plan-verify` (or on `verify2 + strict` if the
+goal is to maximise the best setting). Optional upside checks: 64k reply and
+262k context on `verify2 + strict`.
+
+### 4. Planning-strategy completeness — 4 runs
+
+The matrix compares only `plan-verify` and `plan-verify2`. Missing:
+
+- `plan-verify-step` (the old default) with and without strict — 2 runs;
+- `open-plan` with and without strict — 2 runs.
+
+`open-plan + strict` is a genuinely different path: the loop does not author the
+plan, but strict verification adds a post-work check. Without strict, open-plan
+has no completion check at all.
+
+### 5. Compaction, recovery and nudge levels — 5 runs
+
+- `plan-verify + predict-messages` — completes the compaction strategy set.
+- `verify2 + predict-files` — was compaction harmful only on plan-verify?
+- `verify2 + strict + prompt-change-plan` — the third runtime strategy.
+- `verify2 + strict + nudge-limit 2` and `3` — only limit 1 has been tested.
+
+### 6. Replication — 16 new runs, already prepared
+
+See [`README_EXPERIMENT_REPLICAS.md`](README_EXPERIMENT_REPLICAS.md). Seed 1 is
+the existing run; two new seeds per setting.
+
+### Minimal complete story
+
+If you only run seven more single-seed cells, run the four from priority 1 and
+the three from priority 2. That completes the core 2⁴ grid and the nudge
+2×2, and tells you whether `verify2 + strict + nudge` beats 43.
 
 ## Recommendations
 
