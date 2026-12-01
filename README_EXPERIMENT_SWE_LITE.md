@@ -73,7 +73,8 @@ That is about **140 GB over the 1 TB soft limit**, but far below the **10 TB har
 limit** and well inside the 14-day grace period. The trial workspaces stay on
 scratch, so the home tree does not grow by another few hundred GB.
 
-After the campaign, free the SIF cache to return below soft:
+After phase 4 (which also reuses these SIFs), free the cache to return below
+soft:
 
 ```bash
 MODE=after-swe DRY_RUN=0 CONFIRM=yes \
@@ -150,10 +151,11 @@ results/swe-lite-full-pi/
 results/swe-lite-full-opencode/
 ```
 
-## After the run
+## After phase 4
 
-Summaries, predictions and patches are already copied back. Free the home SIF
-cache (and any old testbeds) to return below the soft quota:
+Summaries, predictions and patches are already copied back. If the multi-model
+set (phase 4) is still to come, keep the SIF cache until it finishes. Then free
+the home SIF cache (and any old testbeds) to return below the soft quota:
 
 ```bash
 MODE=after-swe DRY_RUN=0 CONFIRM=yes \

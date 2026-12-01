@@ -63,7 +63,8 @@ Each prints its `sbatch` commands and submits nothing.
 ## Submit
 
 These are **phase 3** in [`README_RUN_PLAN.md`](README_RUN_PLAN.md): run them
-after the TB seed replication and the SWE-bench Lite campaign have finished.
+after the SWE-bench Lite campaign and the multi-model set (phase 4) have
+finished.
 
 ```bash
 SUBMIT=1 bash experiments/settings-runs/run_plan.sh phase3

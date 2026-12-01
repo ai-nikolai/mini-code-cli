@@ -7,12 +7,12 @@ The prepared campaigns are run in four phases, in this order:
 | 1 | TB multi-seed replication | 16 |
 | 2a | SWE-bench Lite SIF preparation | 1 CPU |
 | 2b | SWE-bench Lite agents | 4 GPU |
-| 3 | Extra TB ablations | 7 |
 | 4 | Minimal multi-model set | 16 |
+| 3 | Extra TB ablations | 7 |
 
-Phase 3 can also be repeated on SWE-bench Lite later; those configs are not
-prepared yet. Phase 4 includes SWE-bench Lite, so keep the SIF cache until it
-finishes.
+Phase 4 is deliberately before phase 3: it reuses the SWE-bench Lite SIF cache
+from phase 2a. Phase 3 is TB-only and can run afterwards. The ablations can also
+be repeated on SWE-bench Lite later; those configs are not prepared yet.
 
 The coordinator is deliberately manual — it does not chain phases with Slurm
 dependencies. Run a phase, inspect the result, then run the next. Everything
@@ -105,7 +105,29 @@ MODE=after-swe DRY_RUN=0 CONFIRM=yes \
 
 That returns home usage below the soft limit.
 
+## Phase 4 — minimal multi-model set (16 jobs)
+
+Runs after phase 2 and before phase 3. Two extra models, each with the best
+mini-code setting plus three baselines, on both benchmarks:
+
+```text
+Qwen/Qwen3-Coder-30B-A3B-Instruct
+ornith-ai/Ornith-1.5-9B
+```
+
+```bash
+bash experiments/settings-runs/run_plan.sh phase4           # dry run
+SUBMIT=1 bash experiments/settings-runs/run_plan.sh phase4
+```
+
+This needs the phase-2a SWE SIF cache. See
+[`README_EXPERIMENT_MULTIMODEL.md`](README_EXPERIMENT_MULTIMODEL.md).
+
+After phase 4, free the SIF cache as above, then run phase 3.
+
 ## Phase 3 — extra TB ablations (7 jobs)
+
+Runs after phase 4:
 
 ```bash
 bash experiments/settings-runs/run_plan.sh phase3           # dry run
@@ -122,26 +144,6 @@ Summarise with:
 ```bash
 python3 experiments/settings-runs/summarize_complete_ablations.py
 ```
-
-## Phase 4 — minimal multi-model set (16 jobs)
-
-Two extra models, each with the best mini-code setting plus three baselines, on
-both benchmarks:
-
-```text
-Qwen/Qwen3-Coder-30B-A3B-Instruct
-ornith-ai/Ornith-1.5-9B
-```
-
-```bash
-bash experiments/settings-runs/run_plan.sh phase4           # dry run
-SUBMIT=1 bash experiments/settings-runs/run_plan.sh phase4
-```
-
-This needs the phase-2a SWE SIF cache. See
-[`README_EXPERIMENT_MULTIMODEL.md`](README_EXPERIMENT_MULTIMODEL.md).
-
-After phase 4, free the SIF cache as above.
 
 ## Later — ablations on SWE-bench Lite
 

@@ -1,6 +1,8 @@
 # Minimal multi-model set
 
-Prepared, not submitted. Phase 4 of [`README_RUN_PLAN.md`](README_RUN_PLAN.md).
+Prepared, not submitted. Phase 4 of [`README_RUN_PLAN.md`](README_RUN_PLAN.md);
+it runs after the SWE-bench Lite campaign and **before** the extra ablations
+(phase 3), because it reuses the SWE Lite SIF cache.
 
 Two additional local models, each with the same four runs per benchmark:
 
