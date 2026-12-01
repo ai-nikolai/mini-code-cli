@@ -129,6 +129,38 @@ class MiniCodeAgent(AgentAdapter):
             _SWE, flags=_SWE["flags"] + ["--plan", "--strict-verify",
                                         "--dynamic-todo-tracking"],
             plan_strategy="plan-verify"),
+        # Complete-ablations set 1: the four missing cells of the
+        # strategy x strict x todos x prompt-change grid.
+        "swe-plan-verify-todos": dict(
+            _SWE, flags=_SWE["flags"] + ["--plan", "--dynamic-todo-tracking"],
+            plan_strategy="plan-verify"),
+        "swe-plan-verify-todos-prompt-change": dict(
+            _SWE, flags=_SWE["flags"] + ["--plan", "--dynamic-todo-tracking",
+                                        "--runtime-strategy", "prompt-change"],
+            plan_strategy="plan-verify"),
+        "swe-plan-verify-strict-todos-prompt-change": dict(
+            _SWE, flags=_SWE["flags"] + ["--plan", "--strict-verify",
+                                        "--dynamic-todo-tracking",
+                                        "--runtime-strategy", "prompt-change"],
+            plan_strategy="plan-verify"),
+        "swe-plan-verify2-todos-prompt-change": dict(
+            _SWE, flags=_SWE["flags"] + ["--plan", "--dynamic-todo-tracking",
+                                        "--runtime-strategy", "prompt-change"],
+            plan_strategy="plan-verify2"),
+        # Complete-ablations set 2: the reply/context budget 2x2. 32k/200k is
+        # the existing control; these are the three missing cells.
+        "swe-plan-verify-8k-200k": dict(
+            _SWE, flags=_SWE["flags"] + ["--plan"],
+            plan_strategy="plan-verify",
+            max_tokens=8_192, max_context_tokens=200_000),
+        "swe-plan-verify-32k-131k": dict(
+            _SWE, flags=_SWE["flags"] + ["--plan"],
+            plan_strategy="plan-verify",
+            max_tokens=32_768, max_context_tokens=131_072),
+        "swe-plan-verify-8k-131k": dict(
+            _SWE, flags=_SWE["flags"] + ["--plan"],
+            plan_strategy="plan-verify",
+            max_tokens=8_192, max_context_tokens=131_072),
         "swe-plan-verify2": dict(
             _SWE, flags=_SWE["flags"] + ["--plan"],
             plan_strategy="plan-verify2"),

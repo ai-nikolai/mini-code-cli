@@ -66,6 +66,13 @@ All `swe-*` presets also set: 200,000 max context tokens, 600 s tool timeout,
 | `swe-plan-verify-prompt-change` | plan + review + recovery | `swe-plan-verify` + `--runtime-strategy prompt-change` |
 | `swe-plan-verify-prompt-change-strict` | plan + review + recovery + strict | previous + `--strict-verify` |
 | `swe-plan-verify-strict-todos` | plan + review + strict + todos | `swe-plan-verify-strict` + `--dynamic-todo-tracking` |
+| `swe-plan-verify-todos` | plan + review + todos | `swe-plan-verify` + `--dynamic-todo-tracking` |
+| `swe-plan-verify-todos-prompt-change` | plan + review + todos + recovery | `swe-plan-verify-todos` + `--runtime-strategy prompt-change` |
+| `swe-plan-verify-strict-todos-prompt-change` | plan + review + strict + todos + recovery | `swe-plan-verify-strict-todos` + `--runtime-strategy prompt-change` |
+| `swe-plan-verify2-todos-prompt-change` | verify2 + todos + recovery | `swe-plan-verify2-todos` + `--runtime-strategy prompt-change` |
+| `swe-plan-verify-8k-200k` | plan-verify, 8k reply / 200k context | `swe-plan-verify` with `max_tokens=8192`, `max_context_tokens=200000` |
+| `swe-plan-verify-32k-131k` | plan-verify, 32k reply / 131k context | `swe-plan-verify` with `max_tokens=32768`, `max_context_tokens=131072` |
+| `swe-plan-verify-8k-131k` | plan-verify, 8k reply / 131k context | `swe-plan-verify` with `max_tokens=8192`, `max_context_tokens=131072` |
 | `swe-plan-verify2` | plan + STATUS verdict | `swe` + `--plan --plan-strategy plan-verify2` |
 | `swe-plan-verify2-strict` | verify2 + strict | `swe-plan-verify2` + `--strict-verify` |
 | `swe-plan-verify2-todos` | verify2 + todos | `swe-plan-verify2` + `--dynamic-todo-tracking` |

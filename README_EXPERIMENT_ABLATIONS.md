@@ -275,6 +275,11 @@ If you only run seven more single-seed cells, run the four from priority 1 and
 the three from priority 2. That completes the core 2⁴ grid and the nudge
 2×2, and tells you whether `verify2 + strict + nudge` beats 43.
 
+The four 2⁴-completion runs and the three budget cells are prepared as
+**complete_ablations_1** and **complete_ablations_2**; see
+[`README_EXPERIMENT_COMPLETE_ABLATIONS.md`](README_EXPERIMENT_COMPLETE_ABLATIONS.md).
+They are not submitted while the cluster is down.
+
 ## Recommendations
 
 1. Use **`plan-verify2 + --strict-verify`** as the default general setting.
