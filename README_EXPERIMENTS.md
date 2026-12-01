@@ -183,6 +183,10 @@ The 3-seed replication study (8 settings, existing run + 2 new runs each) is
 prepared in **[`README_EXPERIMENT_REPLICAS.md`](README_EXPERIMENT_REPLICAS.md)**.
 It is not submitted while the cluster is down.
 
+The full SWE-bench Lite campaign (300 instances, four agents) is prepared in
+**[`README_EXPERIMENT_SWE_LITE.md`](README_EXPERIMENT_SWE_LITE.md)**. It uses
+node-local scratch so the 1 TB home quota is not at risk.
+
 ## Stdlib-only HTTP
 
 The last third-party dependency has been removed. `mini_code_cli/utils.py` now
