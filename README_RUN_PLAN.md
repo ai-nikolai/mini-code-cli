@@ -22,6 +22,34 @@ defaults to a dry run; `SUBMIT=1` is required.
 cd /hx2-weka/home/nr1713/mini-code-cli
 ```
 
+## Schedule everything at once
+
+The whole chain can be submitted with Slurm dependencies:
+
+```bash
+SUBMIT=1 bash experiments/settings-runs/schedule_all.sh
+```
+
+It submits 44 jobs:
+
+- 16 TB seed jobs;
+- 1 SWE SIF preparation job, `afterany` all 16 seeds;
+- 4 SWE agent jobs, `afterany` the SIF preparation;
+- 16 multi-model jobs, `afterany` the 4 SWE runs;
+- 7 ablation jobs, `afterany` the 16 multi-model jobs.
+
+`afterany` is deliberate: campaign jobs can exit `rc=2` when individual tasks
+fail while the summary is still complete. The SWE agent jobs themselves check
+for all 300 SIFs, so an incomplete preparation fails visibly rather than
+silently.
+
+To resume only the dependent phases after phase 1 is already queued:
+
+```bash
+PHASE1_IDS="1889152:1889153:..." \
+SUBMIT=1 bash experiments/settings-runs/schedule_all.sh
+```
+
 ## Phase 0 — pre-flight
 
 ```bash
