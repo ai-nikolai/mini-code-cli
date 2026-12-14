@@ -155,6 +155,20 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(row["mean_reward"], 0.5)
         self.assertEqual(row["mean_seconds"], 10.0)
 
+    def test_row_includes_uniform_vllm_token_columns(self):
+        row = summary_module.row_for(
+            "swe-bench", "mini-code", "short_eval", "run",
+            [self._trial_outcome(True), self._trial_outcome(False)],
+            token_usage={"prompt_tokens_delta": 1000,
+                         "generation_tokens_delta": 200,
+                         "requests_delta": 5})
+        self.assertEqual(row["vllm_prompt_tokens"], 1000)
+        self.assertEqual(row["vllm_generation_tokens"], 200)
+        self.assertEqual(row["vllm_total_tokens"], 1200)
+        self.assertEqual(row["vllm_requests"], 5)
+        self.assertEqual(row["mean_vllm_tokens"], 600.0)
+        self.assertEqual(row["mean_vllm_prompt_tokens"], 500.0)
+
     def test_rewards_come_from_the_suite_when_it_reports_them(self):
         row = summary_module.row_for(
             "terminalbench-2.1", "pi", "short", "run",

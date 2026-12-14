@@ -10,6 +10,8 @@ The post-upgrade run order — TB seeds, then SWE-bench Lite SIFs/runs, then the
 extra ablations, then the minimal multi-model set — is in
 **[`README_RUN_PLAN.md`](README_RUN_PLAN.md)**. The multi-model details are in
 **[`README_EXPERIMENT_MULTIMODEL.md`](README_EXPERIMENT_MULTIMODEL.md)**.
+Token accounting (agent-reported vs uniform vLLM totals) is explained in
+**[`README_TOKEN_COUNTS.md`](README_TOKEN_COUNTS.md)**.
 
 ## Bottom line
 

@@ -325,8 +325,10 @@ def main(argv=None):
             continue
         runner.run(trials, run_id=agent)
         outcomes = summary_module.read_run_outcomes(runner.run_dir(agent))
+        token_usage = summary_module.read_vllm_token_usage(runner.run_dir(agent))
         rows.append(summary_module.row_for(
-            label, agent, args.mode, f"{run_id}/{agent}", outcomes))
+            label, agent, args.mode, f"{run_id}/{agent}", outcomes,
+            token_usage=token_usage))
         metric_paths.append(os.path.join(runner.run_dir(agent), "metrics.csv"))
 
     if args.dry_run:

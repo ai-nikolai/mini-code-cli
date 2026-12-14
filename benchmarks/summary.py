@@ -25,7 +25,63 @@ SUMMARY_COLUMNS = (
     "errors", "timeouts", "mean_prompt_tokens", "mean_completion_tokens",
     "mean_llm_calls", "mean_tool_calls", "mean_turns", "mean_cost_usd",
     "tool_names",
+    # Agent-neutral totals scraped from vLLM's /metrics for the whole trial.
+    # Unlike mean_tokens (agent-reported and missing on some timeouts), these
+    # cover every request the server handled.
+    "vllm_prompt_tokens", "vllm_generation_tokens", "vllm_total_tokens",
+    "vllm_requests", "mean_vllm_prompt_tokens", "mean_vllm_generation_tokens",
+    "mean_vllm_tokens",
 )
+
+
+def _sum_token_usage(token_usage):
+    """Sum manifest ``token_usage`` records (one dict per trial)."""
+    if not token_usage:
+        return None
+    records = token_usage if isinstance(token_usage, list) else [token_usage]
+    prompt = generation = requests = 0
+    found = False
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        if (record.get("prompt_tokens_delta") is None
+                and record.get("generation_tokens_delta") is None):
+            continue
+        found = True
+        prompt += int(record.get("prompt_tokens_delta") or 0)
+        generation += int(record.get("generation_tokens_delta") or 0)
+        requests += int(record.get("requests_delta") or 0)
+    if not found:
+        return None
+    return prompt, generation, requests
+
+
+def vllm_token_columns(token_usage, trials):
+    """Uniform server-side token columns for one summary row."""
+    totals = _sum_token_usage(token_usage)
+    if totals is None:
+        return {
+            "vllm_prompt_tokens": None,
+            "vllm_generation_tokens": None,
+            "vllm_total_tokens": None,
+            "vllm_requests": None,
+            "mean_vllm_prompt_tokens": None,
+            "mean_vllm_generation_tokens": None,
+            "mean_vllm_tokens": None,
+        }
+    prompt, generation, requests = totals
+    total = prompt + generation
+    per_trial = (lambda value: round(value / trials, 4)
+                 if trials else None)
+    return {
+        "vllm_prompt_tokens": prompt,
+        "vllm_generation_tokens": generation,
+        "vllm_total_tokens": total,
+        "vllm_requests": requests,
+        "mean_vllm_prompt_tokens": per_trial(prompt),
+        "mean_vllm_generation_tokens": per_trial(generation),
+        "mean_vllm_tokens": per_trial(total),
+    }
 
 #: Filename written into the campaign directory.
 SUMMARY_FILENAME = "summary_results.csv"
@@ -93,7 +149,8 @@ def _metric_mean(outcomes, key):
     return _mean(values)
 
 
-def row_for(dataset, agent, mode, run_id, outcomes, status="ok"):
+def row_for(dataset, agent, mode, run_id, outcomes, status="ok",
+            token_usage=None):
     """Build one summary row from a run's outcomes.
 
     ``pass_rate`` is ``resolved / (resolved + unresolved)``: a harness error or
@@ -138,7 +195,21 @@ def row_for(dataset, agent, mode, run_id, outcomes, status="ok"):
         "tool_names": ";".join(sorted({
             name for outcome in outcomes
             for name in (outcome_metrics(outcome).get("tool_names") or [])})),
+        **vllm_token_columns(token_usage, trials),
     }
+
+
+def read_vllm_token_usage(run_dir):
+    """Read per-trial vLLM token deltas from a run's manifest."""
+    manifest_path = os.path.join(run_dir, "manifest.json")
+    try:
+        with open(manifest_path, encoding="utf-8") as handle:
+            manifest = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    usages = [trial.get("token_usage") for trial in manifest.get("trials", [])
+              if isinstance(trial, dict) and trial.get("token_usage")]
+    return usages or None
 
 
 def write_summary(results_dir, rows, filename=SUMMARY_FILENAME):
@@ -195,4 +266,5 @@ def run_metadata(run_dir):
 
 
 __all__ = ["SUMMARY_COLUMNS", "SUMMARY_FILENAME", "read_run_outcomes",
-           "row_for", "run_metadata", "write_summary"]
+           "read_vllm_token_usage", "row_for", "run_metadata",
+           "vllm_token_columns", "write_summary"]
