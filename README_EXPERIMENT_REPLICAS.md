@@ -79,24 +79,37 @@ It reads the existing run as **Run 1** and the new `-r2` / `-r3` runs as
 **Run 2 / Run 3**, and reports mean, median, standard deviation and mean errors.
 Until the new jobs finish, the new columns show `—`.
 
-Template:
+Results:
 
 | Setting | Run 1 | Run 2 | Run 3 | Mean | Median | SD | Mean errors |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| verify2 + strict | 43 | — | — | — | — | — | — |
-| plan-verify | 42 | — | — | — | — | — | — |
-| verify2 | 32 | — | — | — | — | — | — |
-| plan-verify + strict | 35 | — | — | — | — | — | — |
-| plan-verify + nudge | 40 | — | — | — | — | — | — |
-| Claude Code | 38 | — | — | — | — | — | — |
-| OpenCode | 36 | — | — | — | — | — | — |
-| Pi | 34 | — | — | — | — | — | — |
+| verify2 + strict | 43 | 36 | 34 | **37.7** | 36.0 | 4.7 | 33.7 |
+| plan-verify + nudge | 40 | 35 | 37 | **37.3** | 37.0 | 2.5 | 33.3 |
+| plan-verify | 42 | 35 | 34 | **37.0** | 35.0 | 4.4 | 33.0 |
+| Claude Code | 38 | 37 | 36 | **37.0** | 37.0 | 1.0 | 24.7 |
+| verify2 | 32 | 43 | 33 | 36.0 | 33.0 | 6.1 | 33.7 |
+| plan-verify + strict | 35 | 34 | 38 | 35.7 | 35.0 | 2.1 | 36.0 |
+| Pi | 34 | 35 | 36 | 35.0 | 35.0 | 1.0 | 30.0 |
+| OpenCode | 36 | 1 | 2 | 13.0 | 2.0 | 19.9 | 59.3 |
+
+**OpenCode Runs 2 and 3 are invalid**: 80 task errors each, including 58/61
+`AddTestsDirError`, and every one of those is a container memory-limit kill at
+the task's 1.9 GB profile (for example `1969MB > 1946MB`). Run 1 had only one
+failure at that profile. The code did not change between the runs; they straddle
+the cluster upgrade. Use only Run 1 (36/87) until OpenCode is rerun or the memory
+issue is resolved.
+
+Verify2 is genuinely high-variance: its three seeds flip 18–23 tasks per pair;
+only 20/87 tasks resolve in all three, 37 resolve in none and 30 are mixed. The
+43-run used 45 LLM calls / 1.4M tokens / 785 s, while the 32 and 33 runs used
+57–58 calls / 2.0M tokens / 920 s and hit more timeouts. Treat 43/87 as a
+favorable seed, not a stable capability estimate.
 
 ## How to read it
 
 - Compare **medians and the spread**, not just the best seed.
-- If `verify2 + strict` and `plan-verify` overlap heavily, the current 43 vs 42
-  ordering is noise.
+- The top four settings overlap heavily; the 43 vs 42 ordering from one seed
+  is not a stable ranking.
 - A difference of 1–2 tasks is within the range seen between task flips; treat
   it as unresolved unless the three seeds separate cleanly.
 - The baseline columns answer a separate question: whether the aligned 32k/200k

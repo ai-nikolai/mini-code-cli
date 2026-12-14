@@ -280,6 +280,28 @@ The four 2⁴-completion runs and the three budget cells are prepared as
 [`README_EXPERIMENT_COMPLETE_ABLATIONS.md`](README_EXPERIMENT_COMPLETE_ABLATIONS.md).
 They are not submitted while the cluster is down.
 
+## Replication update (3 seeds)
+
+The 3-seed replication is in
+[`README_EXPERIMENT_REPLICAS.md`](README_EXPERIMENT_REPLICAS.md). The headline
+means are:
+
+| Setting | 3-seed mean | SD |
+|---|---:|---:|
+| verify2 + strict | **37.7** | 4.7 |
+| plan-verify + nudge | 37.3 | 2.5 |
+| plan-verify | 37.0 | 4.4 |
+| Claude Code | 37.0 | 1.0 |
+| verify2 | 36.0 | 6.1 |
+| plan-verify + strict | 35.7 | 2.1 |
+| Pi | 35.0 | 1.0 |
+
+The top settings are within ~2 tasks and overlap heavily. The single-seed 43/87
+scores were favorable seeds; `verify2` alone varies by 11 tasks across seeds
+(32 / 43 / 33) and its 43 used fewer turns, tokens and timeouts than its low
+seeds. OpenCode runs 2–3 are invalid: they are container memory-limit kills at
+the 1.9 GB task profile, not model results. See the replication doc for details.
+
 ## Recommendations
 
 1. Use **`plan-verify2 + --strict-verify`** as the default general setting.
