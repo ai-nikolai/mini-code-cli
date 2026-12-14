@@ -35,8 +35,14 @@ deltas:
 ```
 
 This is agent-neutral and covers every request the server handled, including
-timed-out tasks. All completed TB runs and baselines have these totals. Remote
-API endpoints do not expose the counters, so they stay empty for those runs.
+timed-out tasks. All completed single-job TB runs and baselines have these totals. Remote API
+endpoints do not expose the counters, so they stay empty for those runs.
+
+One caveat: run `03 verify2 + strict` was OOM-killed and resumed. The final
+manifest only has the vLLM delta for the 16 tasks the resumed job ran, not the
+first 71; its `vllm_*` columns are therefore blank in the campaign summary
+rather than being silently divided by 87. All other current TB runs cover the
+whole 87-task trial.
 
 ## 3. Campaign `summary_results.csv`
 
@@ -74,9 +80,10 @@ tasks; the second is the server's total divided by all trials.
 ## Backfill and future runs
 
 The existing campaign summaries were backfilled from their manifests, so every
-completed TB run now has both old and new columns. Old SWE smoke runs predate
-the vLLM metrics path and remain empty; the pending phase-2b SWE runs and the
-multi-model jobs will populate these columns when they finish.
+completed TB run now has both old and new columns (except the partial run 03
+vLLM fields noted above). Old SWE smoke runs predate the vLLM metrics path and
+remain empty; the pending phase-2b SWE runs and the multi-model jobs will
+populate these columns when they finish.
 
 ## How to read token counts
 
