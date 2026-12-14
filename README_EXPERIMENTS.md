@@ -11,7 +11,9 @@ extra ablations, then the minimal multi-model set — is in
 **[`README_RUN_PLAN.md`](README_RUN_PLAN.md)**. The multi-model details are in
 **[`README_EXPERIMENT_MULTIMODEL.md`](README_EXPERIMENT_MULTIMODEL.md)**.
 Token accounting (agent-reported vs uniform vLLM totals) is explained in
-**[`README_TOKEN_COUNTS.md`](README_TOKEN_COUNTS.md)**.
+**[`README_TOKEN_COUNTS.md`](README_TOKEN_COUNTS.md)**. The token/request vs
+score Pareto plots are in
+**[`README_EXPERIMENT_PARETO.md`](README_EXPERIMENT_PARETO.md)**.
 
 ## Bottom line
 
