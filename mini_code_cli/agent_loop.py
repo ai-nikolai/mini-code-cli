@@ -29,9 +29,11 @@ import json
 import re
 import time
 import argparse
+import subprocess
 
 from . import background as background_mod
 from . import prompts
+from . import prompt_cut
 from . import shell_safety_utils
 from . import tools
 from . import utils
@@ -170,6 +172,23 @@ def parse_args():
     parser.add_argument("--llm-timeout", type=int, default=DEFAULT_HTTP_TIMEOUT, help=f"HTTP timeout in seconds for LLM requests (reasoning models can be slow). default={DEFAULT_HTTP_TIMEOUT}")
     parser.add_argument("--tool-timeout", type=int, default=DEFAULT_TOOL_TIMEOUT, help=f"Timeout in seconds for a single tool call. default={DEFAULT_TOOL_TIMEOUT}")
     parser.add_argument("--max-context-tokens", type=int, default=None, help="Input-token budget before the conversation is compacted into a summary. This is the primary compaction trigger: it is compared against the projected size of the next request (the server-reported prompt tokens, plus an estimate for whatever was appended since) plus the output reserve (--max-tokens, or a default). Unset (default): derived from the model's context window minus the output reserve and a safety margin, falling back to a conservative window for unknown models. Lower it to compact sooner.")
+    parser.add_argument("--prompt-cut-tokens", type=int, default=0,
+                        help="Per-request prompt budget in estimated tokens; clips old tool outputs and large old messages. 0 (default) disables prompt cutting.")
+    parser.add_argument("--prompt-cut-old-tool-chars", type=int,
+                        default=prompt_cut.DEFAULT_OLD_TOOL_CHARS,
+                        help=f"Keep at most this many characters of each old tool output per request. default={prompt_cut.DEFAULT_OLD_TOOL_CHARS}")
+    parser.add_argument("--prompt-cut-recent-tool-chars", type=int,
+                        default=prompt_cut.DEFAULT_RECENT_TOOL_CHARS,
+                        help=f"Keep at most this many characters of each recent tool output per request. default={prompt_cut.DEFAULT_RECENT_TOOL_CHARS}")
+    parser.add_argument("--prompt-cut-keep-tool-messages", type=int,
+                        default=prompt_cut.DEFAULT_KEEP_TOOL_MESSAGES,
+                        help=f"How many recent tool outputs are kept intact. default={prompt_cut.DEFAULT_KEEP_TOOL_MESSAGES}")
+    parser.add_argument("--verify-context-tokens", type=int, default=0,
+                        help="Token budget for the transcript included in plan/review/verify prompts. 0 (default) keeps the full transcript.")
+    parser.add_argument("--verify-command", action="append", default=None,
+                        help="Command to run in --allowed-dir before completion verification; its exit code and output are included as ground-truth evidence. Repeatable.")
+    parser.add_argument("--grounded-verify", action="store_true",
+                        help="Include recent tool outputs and a read-only git status/diff snapshot as ground-truth evidence in the completion verifier prompt.")
     parser.add_argument("--compaction-strategy", choices=compaction_mod.strategy_choices(),
                         default=compaction_mod.DEFAULT_COMPACTION_STRATEGY,
                         help="How to compact history. summarise: summary only (default). predict-files: summary + re-read the files the model predicts it needs. predict-messages: summary + the original messages the model predicts are worth keeping.")
@@ -2733,6 +2752,87 @@ class AgentSession:
             return
         self.plan_manager.write_goal(stripped)
 
+    def _verify_context_tokens(self):
+        """Token budget for transcripts embedded in plan/review/verify prompts."""
+        raw = getattr(self.args, "verify_context_tokens", 0)
+        try:
+            raw = int(raw)
+        except (TypeError, ValueError):
+            raw = 0
+        return raw if raw > 0 else None
+
+    def _prompt_cut_budget(self):
+        """Per-request prompt budget in estimated tokens (0 disables cutting)."""
+        raw = getattr(self.args, "prompt_cut_tokens", 0) or 0
+        try:
+            raw = int(raw)
+        except (TypeError, ValueError):
+            return 0
+        return max(0, raw)
+
+    def _verification_evidence(self):
+        """Collect tool-grounded evidence for the completion verifier.
+
+        The verifier used to see only the assistant's own narrative.  This
+        adds the most recent tool outputs, a read-only git snapshot (when
+        available) and the exit/output of any explicit --verify-command.
+        Returns ``(evidence_text, failed_commands)``.
+        """
+        commands = getattr(self.args, "verify_command", None) or []
+        grounded = bool(getattr(self.args, "grounded_verify", False)) or bool(commands)
+        if not grounded:
+            return "", []
+        parts = []
+        tool_messages = [
+            message for message in self.messages
+            if isinstance(message, dict) and message.get("role") == "tool"]
+        for message in tool_messages[-6:]:
+            content = media.content_text(message.get("content"))
+            if content.strip():
+                parts.append("recent tool output:\n"
+                             + prompt_cut.clip_text(content, 1500))
+        allowed = getattr(self, "allowed_dir", None)
+        if allowed and os.path.isdir(allowed):
+            for label, argv in (
+                    ("git status --short", ["git", "status", "--short"]),
+                    ("git diff --stat", ["git", "diff", "--stat"])):
+                try:
+                    result = subprocess.run(
+                        argv, cwd=allowed, capture_output=True, text=True,
+                        timeout=10)
+                except Exception:
+                    continue
+                output = (result.stdout or "").strip()
+                if result.returncode == 0 and output:
+                    parts.append(label + ":\n"
+                                 + prompt_cut.clip_text(output, 2000))
+        failed = []
+        for command in commands:
+            timeout = min(int(getattr(self.args, "tool_timeout", 120) or 120),
+                          300)
+            try:
+                result = subprocess.run(
+                    command, shell=True, cwd=allowed or ".",
+                    capture_output=True, text=True, timeout=timeout)
+                output = "\n".join(
+                    piece for piece in (result.stdout or "", result.stderr or "")
+                    if piece.strip()).strip()
+                parts.append(
+                    "verification command: %s\nexit code: %d\n%s"
+                    % (command, result.returncode,
+                       prompt_cut.clip_text(output, 4000)))
+                if result.returncode != 0:
+                    failed.append(command)
+            except subprocess.TimeoutExpired:
+                parts.append("verification command: %s\nTIMED OUT after %ss"
+                             % (command, timeout))
+                failed.append(command)
+            except Exception as exc:  # noqa: BLE001 - evidence is best effort
+                parts.append("verification command: %s\nfailed to run: %s"
+                             % (command, exc))
+                failed.append(command)
+        return ("\n\n".join(parts) or "(no tool evidence collected)", failed)
+
     def _generate_plan_and_inject(self, current_instruction, recovery=False):
         """Ask the model to author a plan for the current instruction.
 
@@ -2741,7 +2841,9 @@ class AgentSession:
         ``CURRENT_PLAN.md`` because that document belongs to the agent.
         """
         self.console.pause_point()
-        plan_prompt_text = prompts.plan_prompt(self.messages, current_instruction)
+        plan_prompt_text = prompts.plan_prompt(
+            self.messages, current_instruction,
+            max_tokens=self._verify_context_tokens())
         plan_text = ""
         self._begin_activity("generating plan")
         try:
@@ -2819,9 +2921,23 @@ class AgentSession:
         """Once the work looks done, review the plan's completion.
         """
         self.console.pause_point()
+        evidence, failed_commands = self._verification_evidence()
+        if failed_commands:
+            summary = ("Verification command failed: "
+                       + ", ".join(failed_commands) + "\n\n" + evidence)
+            self.plan_manager.write_plan_summary(summary)
+            self.console.note(
+                "Verification command failed; plan marked unfinished.", "warn")
+            self.messages.append({
+                "role": "user",
+                "content": "Plan completion summary (from CURRENT_PLAN.md):\n%s"
+                % summary.strip(),
+            })
+            return True
         plan_prompt_text = prompts.plan_review_prompt(
             self.messages, self.plan_manager.goal or "",
-            strict=self.strict_verify)
+            strict=self.strict_verify, evidence=evidence,
+            max_tokens=self._verify_context_tokens())
         summary = ""
         self._begin_activity("reviewing plan")
         try:
@@ -2874,11 +2990,21 @@ class AgentSession:
         done, so a DONE turn ends without leaving an orphan user message.
         """
         self.console.pause_point()
+        evidence, failed_commands = self._verification_evidence()
+        if failed_commands:
+            summary = ("Verification command failed: "
+                       + ", ".join(failed_commands) + "\n\n" + evidence)
+            self.plan_manager.write_plan_summary(summary)
+            self.console.note(
+                "Verification command failed; marking unfinished.", "warn")
+            return planning.VERIFY_INCOMPLETE, summary
         prompt_text = prompts.plan_verify_prompt(
             self.messages, self.plan_manager.goal or "",
             strict=self.strict_verify,
             plan_document=self._open_plan_document()
-            if self.plan_strategy == planning.OPEN_PLAN else "")
+            if self.plan_strategy == planning.OPEN_PLAN else "",
+            evidence=evidence,
+            max_tokens=self._verify_context_tokens())
         summary = ""
         self._begin_activity("verifying plan")
         try:
@@ -4746,8 +4872,23 @@ class AgentSession:
         # Show a "… thinking" spinner while the LLM works (in-place, non-scrolling;
         # a no-op on non-TTY / ASCII output). Stopped right after the call returns.
         # Capture the transcript length *before* the call: this is exactly how
-        # many messages the reported prompt_tokens describe.
+        # many messages the reported prompt_tokens describe. The request copy
+        # may have old tool outputs clipped (self.messages is never mutated).
         sent_message_count = len(self.messages)
+        request_messages = self.messages
+        cut_budget = self._prompt_cut_budget()
+        if cut_budget > 0:
+            request_messages = prompt_cut.cut_messages_for_request(
+                self.messages, max_tokens=cut_budget,
+                keep_recent_tool_messages=getattr(
+                    self.args, "prompt_cut_keep_tool_messages",
+                    prompt_cut.DEFAULT_KEEP_TOOL_MESSAGES),
+                old_tool_chars=getattr(
+                    self.args, "prompt_cut_old_tool_chars",
+                    prompt_cut.DEFAULT_OLD_TOOL_CHARS),
+                recent_tool_chars=getattr(
+                    self.args, "prompt_cut_recent_tool_chars",
+                    prompt_cut.DEFAULT_RECENT_TOOL_CHARS))
         self.console.start_thinking()
         self._begin_activity(
             f"waiting for LLM response ({self.model or 'model'})")
@@ -4756,7 +4897,7 @@ class AgentSession:
                 utils.unpack_llm_result(
                     self._call_llm(
                         "main",
-                        self.messages,
+                        request_messages,
                         max_tokens=self.args.max_tokens,
                         temperature=self.args.temperature,
                         model=self.model,
