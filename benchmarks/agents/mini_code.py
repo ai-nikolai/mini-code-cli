@@ -167,6 +167,22 @@ class MiniCodeAgent(AgentAdapter):
         "swe-plan-verify2-strict": dict(
             _SWE, flags=_SWE["flags"] + ["--plan", "--strict-verify"],
             plan_strategy="plan-verify2"),
+        # Prompt-budget and tool-grounded verification ablations.
+        "swe-plan-verify2-strict-prompt-cut": dict(
+            _SWE, flags=_SWE["flags"] + ["--plan", "--strict-verify",
+                                        "--prompt-cut-tokens", "32000",
+                                        "--verify-context-tokens", "12000"],
+            plan_strategy="plan-verify2"),
+        "swe-plan-verify2-strict-grounded": dict(
+            _SWE, flags=_SWE["flags"] + ["--plan", "--strict-verify",
+                                        "--grounded-verify"],
+            plan_strategy="plan-verify2"),
+        "swe-plan-verify2-strict-cut-grounded": dict(
+            _SWE, flags=_SWE["flags"] + ["--plan", "--strict-verify",
+                                        "--prompt-cut-tokens", "32000",
+                                        "--verify-context-tokens", "12000",
+                                        "--grounded-verify"],
+            plan_strategy="plan-verify2"),
         "swe-plan-verify2-todos": dict(
             _SWE, flags=_SWE["flags"] + ["--plan",
                                         "--dynamic-todo-tracking"],

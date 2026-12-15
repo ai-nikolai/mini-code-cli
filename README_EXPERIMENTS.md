@@ -84,6 +84,9 @@ All `swe-*` presets also set: 200,000 max context tokens, 600 s tool timeout,
 | `swe-plan-verify-8k-131k` | plan-verify, 8k reply / 131k context | `swe-plan-verify` with `max_tokens=8192`, `max_context_tokens=131072` |
 | `swe-plan-verify2` | plan + STATUS verdict | `swe` + `--plan --plan-strategy plan-verify2` |
 | `swe-plan-verify2-strict` | verify2 + strict | `swe-plan-verify2` + `--strict-verify` |
+| `swe-plan-verify2-strict-prompt-cut` | verify2 + strict + prompt budget | `swe-plan-verify2-strict` + `--prompt-cut-tokens 32000 --verify-context-tokens 12000` |
+| `swe-plan-verify2-strict-grounded` | verify2 + strict + grounded verification | `swe-plan-verify2-strict` + `--grounded-verify` |
+| `swe-plan-verify2-strict-cut-grounded` | prompt budget + grounded verification | `swe-plan-verify2-strict` + prompt budget + `--grounded-verify` |
 | `swe-plan-verify2-todos` | verify2 + todos | `swe-plan-verify2` + `--dynamic-todo-tracking` |
 | `swe-plan-verify2-strict-todos` | verify2 + strict + todos | `swe-plan-verify2-strict` + `--dynamic-todo-tracking` |
 | `swe-plan-verify2-prompt-change` | verify2 + recovery | `swe-plan-verify2` + `--runtime-strategy prompt-change` |
