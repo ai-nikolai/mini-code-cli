@@ -15,7 +15,7 @@ import unittest
 from unittest import mock
 
 from mini_code_cli import (agent_files, agent_loop, compaction, media, planning,
-                           prompts, ui, utils)
+                           prompt_cut, prompts, ui, utils)
 from mini_code_cli.agent_loop import AgentSession, maybe_compact
 
 from test_e2e_agent_loop import (
@@ -744,6 +744,101 @@ class PromptStrategyTest(unittest.TestCase):
             [{"role": "user", "content": "hello"}], "SUMMARY")
         self.assertIn("[0] user: hello", keep)
         self.assertIn("JSON array", keep)
+
+
+
+
+class PromptCutTest(_AdvancedCase):
+    def test_cut_messages_clips_old_tool_outputs_preserving_structure(self):
+        messages = [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "task"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "a", "function": {"name": "run_shell_command",
+                                        "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "a", "content": "OLD-" + "x" * 5000},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "b", "function": {"name": "run_shell_command",
+                                        "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "b", "content": "RECENT-" + "y" * 100},
+        ]
+        cut = prompt_cut.cut_messages_for_request(
+            messages, max_tokens=0, old_tool_chars=200,
+            keep_recent_tool_messages=1)
+        self.assertEqual(len(cut), len(messages))
+        self.assertEqual(cut[1]["content"], "task")
+        self.assertEqual(cut[3]["tool_call_id"], "a")
+        self.assertLess(len(cut[3]["content"]), 500)
+        self.assertIn("clipped", cut[3]["content"])
+        self.assertEqual(cut[5]["content"], messages[5]["content"])
+        # Persistent transcript is untouched.
+        self.assertEqual(messages[3]["content"], "OLD-" + "x" * 5000)
+
+    def test_step_sends_cut_copy_and_keeps_original_history(self):
+        session = self.new_session(start=True, prompt_cut_tokens=1500,
+                                   prompt_cut_old_tool_chars=200,
+                                   prompt_cut_keep_tool_messages=1)
+        session.messages.extend([
+            {"role": "user", "content": "task"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "a", "function": {"name": "run_shell_command",
+                                        "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "a", "content": "OLD-" + "x" * 6000},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "b", "function": {"name": "run_shell_command",
+                                        "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "b", "content": "recent output"},
+        ])
+        stub = StubLLM([("done", [], USAGE)])
+        with mock.patch.object(utils, "call_openai_server", new=stub):
+            session._step()
+        sent = stub.calls[0]
+        old_sent = next(m for m in sent if m.get("tool_call_id") == "a")
+        recent_sent = next(m for m in sent if m.get("tool_call_id") == "b")
+        self.assertLess(len(old_sent["content"]), 500)
+        self.assertEqual(recent_sent["content"], "recent output")
+        original = next(m for m in session.messages
+                        if m.get("tool_call_id") == "a")
+        self.assertEqual(len(original["content"]), 6004)
+
+
+class GroundedVerificationTest(_AdvancedCase):
+    def test_verify_prompt_includes_evidence_and_bounds_transcript(self):
+        messages = [
+            {"role": "user", "content": "do X"},
+            {"role": "assistant", "content": "old huge output " * 4000},
+            {"role": "user", "content": "recent message"},
+        ]
+        text = prompts.plan_verify_prompt(
+            messages, "do X", strict=True, evidence="pytest: 1 failed",
+            max_tokens=200)
+        self.assertIn("TOOL EVIDENCE", text)
+        self.assertIn("pytest: 1 failed", text)
+        self.assertIn("do X", text)
+        self.assertIn("recent message", text)
+        self.assertLess(len(text), 30_000)
+
+    def test_evidence_includes_recent_tool_output_and_command_result(self):
+        session = self.new_session(
+            start=True, grounded_verify=True,
+            verify_command=["printf evidence-ok"])
+        session.messages.append(
+            {"role": "tool", "tool_call_id": "x",
+             "content": "tool-output-marker"})
+        evidence, failed = session._verification_evidence()
+        self.assertIn("tool-output-marker", evidence)
+        self.assertIn("evidence-ok", evidence)
+        self.assertEqual(failed, [])
+
+    def test_failed_verify_command_forces_incomplete_without_llm_call(self):
+        session = self.new_session(
+            plan=True, plan_strategy="plan-verify2", grounded_verify=True,
+            verify_command=["false"])
+        with mock.patch.object(utils, "call_openai_server",
+                               side_effect=AssertionError("LLM called")):
+            status, summary = session._verify_plan_completion()
+        self.assertEqual(status, planning.VERIFY_INCOMPLETE)
+        self.assertIn("Verification command failed", summary)
 
 
 class SessionIdLineTest(_AdvancedCase):

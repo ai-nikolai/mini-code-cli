@@ -96,6 +96,13 @@ given a reference implementation.
 | `--scratchpad` | off | give the agent a free-form `.mini/SCRATCHPAD.md` (plus further scratch files) for thoughts, plans and learnings |
 | `--dynamic-todo-tracking` | off | give the agent a structured session-local todo list (`todo_write` / `todo_update` / `todo_list`), independent of plan mode and the scratchpad |
 | `--compaction-strategy NAME` | `summarise` | `summarise`, `predict-files` or `predict-messages` |
+| `--prompt-cut-tokens N` | 0 (off) | per-request prompt budget in estimated tokens; clips old tool outputs (and, at the budget, large old messages) without mutating persisted history |
+| `--prompt-cut-keep-tool-messages N` | 4 | how many recent tool outputs are kept at the recent cap |
+| `--prompt-cut-old-tool-chars N` | 1200 | max characters kept from each older tool output per request |
+| `--prompt-cut-recent-tool-chars N` | 8000 | max characters kept from each recent tool output per request |
+| `--verify-context-tokens N` | 0 (full) | transcript token budget embedded in plan/review/verify prompts |
+| `--grounded-verify` | off | include recent tool outputs and a read-only git status/diff snapshot as evidence in the completion verifier |
+| `--verify-command CMD` | — | run CMD in `--allowed-dir` before completion verification; a non-zero exit forces the plan to be marked unfinished. Repeatable |
 | `--llm-timeout S` | `500` | HTTP timeout for LLM requests |
 | `--tool-timeout S` | `120` | timeout for a single tool call |
 | `--max-context-tokens N` | derived | input-token budget before the history is compacted |
