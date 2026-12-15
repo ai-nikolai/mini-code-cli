@@ -170,7 +170,10 @@ def parse_args():
     parser.add_argument("--tool-timeout", type=int, default=DEFAULT_TOOL_TIMEOUT, help=f"Timeout in seconds for a single tool call. default={DEFAULT_TOOL_TIMEOUT}")
     parser.add_argument("--max-context-tokens", type=int, default=None, help="Input-token budget before the conversation is compacted into a summary. This is the primary compaction trigger: it is compared against the projected size of the next request (the server-reported prompt tokens, plus an estimate for whatever was appended since) plus the output reserve (--max-tokens, or a default). Unset (default): derived from the model's context window minus the output reserve and a safety margin, falling back to a conservative window for unknown models. Lower it to compact sooner.")
     parser.add_argument("--prompt-cut-tokens", type=int, default=0,
-                        help="Per-request prompt budget in estimated tokens; clips old tool outputs and large old messages. 0 (default) disables prompt cutting.")
+                        help="Per-request prompt budget in estimated tokens; clips tool outputs and large messages. 0 (default) disables prompt cutting.")
+    parser.add_argument("--prompt-cut-mode", choices=prompt_cut.CUT_MODES,
+                        default=prompt_cut.DEFAULT_CUT_MODE,
+                        help="stable (default): clip each message once and keep earlier prompts byte-identical for vLLM prefix-cache reuse; sliding: re-clip tool outputs as they age (more recent detail, more cache misses).")
     parser.add_argument("--prompt-cut-old-tool-chars", type=int,
                         default=prompt_cut.DEFAULT_OLD_TOOL_CHARS,
                         help=f"Keep at most this many characters of each old tool output per request. default={prompt_cut.DEFAULT_OLD_TOOL_CHARS}")
@@ -841,6 +844,10 @@ class AgentSession:
         self._runtime_pending_replan = False
         self._last_tool_result_text = ""
         self._turn_goal = ""
+        # Persisted-clipping memory for --prompt-cut-mode stable: id(message)
+        # -> exact content sent for that message. Keeping it per session lets
+        # later requests extend the prompt without rewriting earlier tokens.
+        self._prompt_cut_state = {}
         self._pending_images = []
 
         self.scratchpad = bool(getattr(self.args, "scratchpad", False))
@@ -1113,6 +1120,7 @@ class AgentSession:
                 self._register_tools(self.args)
             self._prepare_agent_files()
             self.messages = restored
+            self._prompt_cut_state = {}
             self.summary = records
             self.history_index = int(loaded_index)
             # A restored transcript may already contain an --agent-md user turn,
@@ -1166,6 +1174,7 @@ class AgentSession:
         self.last_prompt_tokens = 0
         self.last_prompt_message_count = 0
         self._persistent_messages = []
+        self._prompt_cut_state = {}
         self.restored_session = False
         return False
 
@@ -1713,6 +1722,7 @@ class AgentSession:
                                         console=self.console)
 
         self.messages = messages
+        self._prompt_cut_state = {}
         self.history_index = target_index
         self.summary = new_summary
         self.token_stats = load_usage_segment(self.session_dir, target_index)
@@ -4211,6 +4221,9 @@ class AgentSession:
         self._bill_compaction(segment_before)
 
         if did_compact:
+            # The transcript was replaced; cached clipping decisions no longer
+            # describe these message objects.
+            self._prompt_cut_state = {}
             # The transcript was replaced, so the last prompt-size report now
             # describes a conversation that no longer exists. Dropping it makes
             # the next projection a plain estimate of the (much shorter)
@@ -4256,6 +4269,9 @@ class AgentSession:
         request_messages = self.messages
         cut_budget = self._prompt_cut_budget()
         if cut_budget > 0:
+            cut_mode = getattr(self.args, "prompt_cut_mode",
+                               prompt_cut.DEFAULT_CUT_MODE)
+            stable = cut_mode != "sliding"
             request_messages = prompt_cut.cut_messages_for_request(
                 self.messages, max_tokens=cut_budget,
                 keep_recent_tool_messages=getattr(
@@ -4266,7 +4282,9 @@ class AgentSession:
                     prompt_cut.DEFAULT_OLD_TOOL_CHARS),
                 recent_tool_chars=getattr(
                     self.args, "prompt_cut_recent_tool_chars",
-                    prompt_cut.DEFAULT_RECENT_TOOL_CHARS))
+                    prompt_cut.DEFAULT_RECENT_TOOL_CHARS),
+                stable=stable,
+                state=self._prompt_cut_state if stable else None)
         self.console.start_thinking()
         self._begin_activity(
             f"waiting for LLM response ({self.model or 'model'})")

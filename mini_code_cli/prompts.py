@@ -413,6 +413,9 @@ def plan_review_prompt(messages, goal, strict=False, evidence="", max_tokens=Non
     ``messages`` is the full conversation list (used to see what was done);
     ``goal`` is the current user instruction, used as the bar to judge against.
     ``strict`` adds the evidence checklist used by ``--strict-verify``.
+
+    The fixed instructions, goal and (append-only) conversation come before the
+    volatile evidence block, so repeated review calls share a vLLM prefix cache.
     """
     # .get(): a tool-call-only assistant turn has content None / no key (see
     # compaction_prompt); indexing it here would abort the review.
@@ -444,7 +447,6 @@ Do not take any action yourself -- only report the plan state.
 Use TOOL EVIDENCE as ground truth. If the evidence shows a failed test or
 missing artefact, or the only support for completion is the assistant's own
 claim, mark the plan unfinished.
-{evidence_block}
 Be concise in your analysis.
 
 Current goal:
@@ -452,6 +454,7 @@ Current goal:
 
 Conversation so far:
 {conversation}
+{evidence_block}
 """
     return prompt.strip()
 
@@ -473,7 +476,8 @@ def plan_verify_prompt(messages, goal, strict=False, plan_document="", evidence=
     regular expression instead of a second model step.
 
     ``messages`` is the full conversation; ``goal`` is the instruction the plan
-    must satisfy.
+    must satisfy. Volatile evidence/plan blocks are placed last so repeated
+    verification calls can reuse the cached conversation prefix.
     """
     if max_tokens:
         conversation = _bounded_conversation(messages, max_tokens)
@@ -511,12 +515,13 @@ Rules:
   STATUS: DONE
   STATUS: INCOMPLETE
   STATUS: IN PROGRESS
-{strict_rules}{evidence_block}{plan_block}
+{strict_rules}
 Current goal:
 {goal}
 
 Conversation so far:
 {conversation}
+{plan_block}{evidence_block}
 """
     return prompt.strip()
 
