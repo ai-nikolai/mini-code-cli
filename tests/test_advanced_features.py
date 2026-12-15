@@ -828,6 +828,21 @@ class PromptCutTest(_AdvancedCase):
                         if m.get("tool_call_id") == "a")
         self.assertEqual(len(original["content"]), 1000)
 
+    def test_prompt_cut_does_not_undercount_transcript_for_compaction(self):
+        session = self.new_session(start=True, prompt_cut_tokens=200,
+                                   prompt_cut_old_tool_chars=100,
+                                   prompt_cut_mode="stable")
+        session.messages.extend(self._tool_exchange("a", "A" * 4000))
+        stub = StubLLM([("done", [], USAGE)])
+        with mock.patch.object(utils, "call_openai_server", new=stub):
+            session._step()
+        # The stub reports a tiny prompt token count; the stored transcript is
+        # much larger because prompt cutting only clips the request copy.
+        self.assertEqual(session.last_prompt_tokens, 0)
+        self.assertEqual(session.last_prompt_message_count, 0)
+        self.assertEqual(session._projected_input_tokens(),
+                         tokens.estimate_messages_tokens(session.messages))
+
     def test_cache_stable_mode_keeps_all_previously_sent_messages_identical(self):
         messages = [{"role": "system", "content": "system"},
                     {"role": "user", "content": "task"}]

@@ -4319,7 +4319,15 @@ class AgentSession:
             }
 
         self._record_usage(usage)
-        self._note_prompt_size(usage, sent_message_count)
+        if cut_budget > 0:
+            # The server reported the token count of the *clipped* request;
+            # using it for the persisted transcript would make compaction and
+            # the context bar undercount the full history. Keep the projection
+            # on the full-transcript heuristic while prompt cutting is active.
+            self.last_prompt_tokens = 0
+            self.last_prompt_message_count = 0
+        else:
+            self._note_prompt_size(usage, sent_message_count)
         made_tool_calls = bool(tool_calls)
         if made_tool_calls:
             self.token_stats["tool_calls"] += len(tool_calls)
