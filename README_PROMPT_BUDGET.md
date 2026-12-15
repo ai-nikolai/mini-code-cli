@@ -64,6 +64,23 @@ Keep the old age-based behaviour for comparison with
    system prompt, initial user request, goal/plan blocks and the newest
    messages.
 
+### Interaction with compaction
+
+Compaction runs **before** prompt cutting on every step and still inspects the
+persisted transcript, not the clipped request copy. Its trigger is based on the
+full stored transcript estimate versus the model/compaction context budget
+(`--max-context-tokens`, derived from the model window), independent of
+`--prompt-cut-tokens`. When compaction rolls the history over:
+
+- the prompt-cut state is cleared because the message objects were replaced;
+- the next request is clipped from the new summary + preserved tail;
+- vLLM's prefix cache is fully invalidated by compaction itself (unavoidable),
+  and a fresh stable prefix starts from the compacted transcript.
+
+The server-reported prompt-token count of a clipped request describes only the
+clipped request, so it is not used for compaction/context projection; the
+projection uses the full-transcript estimate while cutting is active.
+
 ### 2. Bounded plan / review / verify prompts
 
 `--verify-context-tokens N` bounds the transcript rendered into the plan,
