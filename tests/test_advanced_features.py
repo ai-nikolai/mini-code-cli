@@ -15,7 +15,7 @@ import unittest
 from unittest import mock
 
 from mini_code_cli import (agent_files, agent_loop, compaction, media, planning,
-                           prompt_cut, prompts, ui, utils)
+                           prompt_cut, prompts, tokens, ui, utils)
 from mini_code_cli.agent_loop import AgentSession, maybe_compact
 
 from test_e2e_agent_loop import (
@@ -862,6 +862,100 @@ class PromptCutTest(_AdvancedCase):
                         if m.get("tool_call_id") == "a")
         self.assertEqual(len(original["content"]), 6004)
 
+    def _tool_exchange(self, call_id, content):
+        return [
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": call_id, "function": {"name": "run_shell_command",
+                                             "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": call_id, "content": content},
+        ]
+
+    def test_step_wires_stable_state_across_consecutive_requests(self):
+        session = self.new_session(start=True, prompt_cut_tokens=10000,
+                                   prompt_cut_old_tool_chars=200,
+                                   prompt_cut_mode="stable")
+        session.messages.extend(self._tool_exchange("a", "A" * 1000))
+        stub = StubLLM([("first", [], USAGE), ("second", [], USAGE)])
+        with mock.patch.object(utils, "call_openai_server", new=stub):
+            session._step()
+            session.messages.extend(self._tool_exchange("b", "B" * 1000))
+            session._step()
+        first_sent, second_sent = stub.calls[0], stub.calls[1]
+        old_first = next(m for m in first_sent if m.get("tool_call_id") == "a")
+        old_second = next(m for m in second_sent if m.get("tool_call_id") == "a")
+        self.assertEqual(old_first["content"], old_second["content"])
+        # The original persisted transcript still holds the full output.
+        original = next(m for m in session.messages
+                        if m.get("tool_call_id") == "a")
+        self.assertEqual(len(original["content"]), 1000)
+
+    def test_cache_stable_mode_keeps_all_previously_sent_messages_identical(self):
+        messages = [{"role": "system", "content": "system"},
+                    {"role": "user", "content": "task"}]
+        messages += self._tool_exchange("a", "A" * 1000)
+        state = {}
+        first = prompt_cut.cut_messages_for_request(
+            messages, max_tokens=0, old_tool_chars=300,
+            stable=True, state=state)
+        messages += self._tool_exchange("b", "B" * 1000)
+        second = prompt_cut.cut_messages_for_request(
+            messages, max_tokens=0, old_tool_chars=300,
+            stable=True, state=state)
+        for old, new in zip(first, second):
+            self.assertEqual(old["content"], new["content"])
+        # Even the newest output was fixed to the stable cap on first send.
+        self.assertEqual(len(second[3]["content"]), 300)
+
+    def test_sliding_mode_changes_earlier_prefix_as_outputs_age(self):
+        messages = [{"role": "system", "content": "system"},
+                    {"role": "user", "content": "task"}]
+        messages += self._tool_exchange("a", "A" * 1000)
+        first = prompt_cut.cut_messages_for_request(
+            messages, max_tokens=0, keep_recent_tool_messages=1,
+            old_tool_chars=100, recent_tool_chars=1000, stable=False)
+        messages += self._tool_exchange("b", "B" * 1000)
+        second = prompt_cut.cut_messages_for_request(
+            messages, max_tokens=0, keep_recent_tool_messages=1,
+            old_tool_chars=100, recent_tool_chars=1000, stable=False)
+        self.assertEqual(len(first[3]["content"]), 1000)
+        self.assertLessEqual(len(second[3]["content"]), 100)
+        self.assertNotEqual(first[3]["content"], second[3]["content"])
+
+    def test_stable_budget_clips_new_tail_without_rewriting_frozen_prefix(self):
+        state = {}
+        messages = [{"role": "system", "content": "system"},
+                    {"role": "user", "content": "task"}]
+        messages += self._tool_exchange("a", "A" * 380)
+        messages += self._tool_exchange("b", "B" * 380)
+        first = prompt_cut.cut_messages_for_request(
+            messages, max_tokens=0, old_tool_chars=400,
+            stable=True, state=state)
+        budget = tokens.estimate_messages_tokens(first) + 95
+        messages += self._tool_exchange("c", "C" * 5000)
+        second = prompt_cut.cut_messages_for_request(
+            messages, max_tokens=budget, old_tool_chars=400,
+            stable=True, state=state)
+        for old, new in zip(first, second):
+            self.assertEqual(old["content"], new["content"])
+        self.assertLessEqual(len(second[-1]["content"]), 240)
+        self.assertLessEqual(tokens.estimate_messages_tokens(second), budget)
+
+    def test_stable_budget_hard_reset_is_frozen_for_later_requests(self):
+        state = {}
+        messages = [{"role": "system", "content": "system"},
+                    {"role": "user", "content": "task"}]
+        for call_id in "abc":
+            messages += self._tool_exchange(call_id, call_id * 1000)
+        first = prompt_cut.cut_messages_for_request(
+            messages, max_tokens=400, old_tool_chars=400,
+            stable=True, state=state)
+        messages += self._tool_exchange("d", "D" * 1000)
+        second = prompt_cut.cut_messages_for_request(
+            messages, max_tokens=0, old_tool_chars=400,
+            stable=True, state=state)
+        for old, new in zip(first, second):
+            self.assertEqual(old["content"], new["content"])
+
 
 class GroundedVerificationTest(_AdvancedCase):
     def test_verify_prompt_includes_evidence_and_bounds_transcript(self):
@@ -878,6 +972,14 @@ class GroundedVerificationTest(_AdvancedCase):
         self.assertIn("do X", text)
         self.assertIn("recent message", text)
         self.assertLess(len(text), 30_000)
+
+    def test_volatile_evidence_follows_the_append_only_conversation(self):
+        messages = [{"role": "user", "content": "do X"},
+                    {"role": "assistant", "content": "MARKER-END"}]
+        text = prompts.plan_verify_prompt(
+            messages, "do X", evidence="EVIDENCE-MARKER")
+        self.assertLess(text.index("MARKER-END"),
+                        text.index("EVIDENCE-MARKER"))
 
     def test_evidence_includes_recent_tool_output_and_command_result(self):
         session = self.new_session(
