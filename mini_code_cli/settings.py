@@ -158,13 +158,14 @@ def _specs():
         SettingSpec(
             "compaction-strategy", "compaction_strategy", "choice",
             compaction_mod.DEFAULT_COMPACTION_STRATEGY,
-            choices=compaction_mod.strategy_choices(),
+            choices=compaction_mod.strategy_choices(), cache="tools",
             label="Compaction strategy",
             help="What survives when history is compacted at the context limit.",
             choice_help={
                 "summarise": "Summary only (default): replace older turns with an LLM-written summary.",
                 "predict-files": "Summary plus re-reading the files the model predicts it still needs.",
                 "predict-messages": "Summary plus the original messages the model predicts are worth keeping.",
+                "continuous_memory": "No summary: page old turns to an append-only log and retrieve them with memory_search/memory_read/memory_tail.",
             }),
         SettingSpec(
             "enable-shell", "enable_shell", "bool", False, cache="tools",

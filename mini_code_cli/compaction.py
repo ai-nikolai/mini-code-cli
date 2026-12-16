@@ -17,10 +17,18 @@ They differ in what else is carried into the new segment after that summary:
     indexes. Those messages are inserted after the summary (in their original
     order). The plan and the in-flight turn follow, as usual.
 
+``continuous_memory``
+    Do not summarise at all. The session keeps an append-only log of every
+    message and pages old turns out of the active prompt, leaving a
+    deterministic checkpoint plus the plan and in-flight turn. The model
+    retrieves old entries on demand with the memory tools (see
+    :mod:`mini_code_cli.continuous_memory`).
+
 Adding a strategy is one :func:`register_strategy` call: the builder receives a
 :class:`CompactionContext` and returns the messages to insert after the
 summary. ``agent_loop.maybe_compact`` handles the surrounding summary, plan and
-in-flight-tail wiring for every strategy.
+in-flight-tail wiring for every strategy. A strategy registered with
+``uses_summary=False`` skips the summariser LLM call entirely.
 """
 
 import json
@@ -33,6 +41,7 @@ from typing import Callable, Optional, Sequence
 SUMMARISE = "summarise"
 PREDICT_FILES = "predict-files"
 PREDICT_MESSAGES = "predict-messages"
+CONTINUOUS_MEMORY = "continuous_memory"
 
 DEFAULT_COMPACTION_STRATEGY = SUMMARISE
 
@@ -112,12 +121,15 @@ class CompactionContext:
 
 
 _BUILDERS = {}
+_NO_SUMMARY_STRATEGIES = set()
 
 
-def register_strategy(name):
+def register_strategy(name, uses_summary=True):
     """Decorator: register a strategy builder under ``name``."""
     def decorate(builder):
         _BUILDERS[name] = builder
+        if not uses_summary:
+            _NO_SUMMARY_STRATEGIES.add(name)
         return builder
     return decorate
 
@@ -129,6 +141,11 @@ def strategy_choices():
 
 def is_strategy(name):
     return name in _BUILDERS
+
+
+def uses_summary(name):
+    """Whether ``name`` asks the model for a summary before the rollover."""
+    return name not in _NO_SUMMARY_STRATEGIES
 
 
 def build_extra_messages(strategy, context):
@@ -153,6 +170,16 @@ def _predict_files(context):
 
 @register_strategy(PREDICT_MESSAGES)
 def _predict_messages(context):
+    if context.predict_messages is None:
+        return []
+    return context.predict_messages(context)
+
+
+@register_strategy(CONTINUOUS_MEMORY, uses_summary=False)
+def _continuous_memory(context):
+    # The session's prediction hook returns the deterministic checkpoint
+    # message (with log ids/counts); the compacted transcript itself is built
+    # by maybe_compact without an LLM call.
     if context.predict_messages is None:
         return []
     return context.predict_messages(context)

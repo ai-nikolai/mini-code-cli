@@ -14,8 +14,9 @@ import sys
 import unittest
 from unittest import mock
 
-from mini_code_cli import (agent_files, agent_loop, compaction, media, planning,
-                           prompt_cut, prompts, tokens, ui, utils)
+from mini_code_cli import (agent_files, agent_loop, compaction,
+                           continuous_memory, media, planning, prompt_cut,
+                           prompts, tokens, ui, utils)
 from mini_code_cli.agent_loop import AgentSession, maybe_compact
 
 from test_e2e_agent_loop import (
@@ -116,7 +117,10 @@ class CompactionHelpersTest(unittest.TestCase):
         self.assertIn("summarise", choices)
         self.assertIn("predict-files", choices)
         self.assertIn("predict-messages", choices)
+        self.assertIn("continuous_memory", choices)
         self.assertEqual(compaction.DEFAULT_COMPACTION_STRATEGY, "summarise")
+        self.assertFalse(compaction.uses_summary("continuous_memory"))
+        self.assertTrue(compaction.uses_summary("summarise"))
 
     def test_parse_keep_indexes_accepts_json_and_bare_lists(self):
         self.assertEqual(compaction.parse_keep_indexes("[2, 5, 9]"), [2, 5, 9])
@@ -234,6 +238,24 @@ class MaybeCompactStrategyTest(unittest.TestCase):
                           "question 1", "answer 1"])
         self.assertEqual(out[-1]["content"], "current question")
 
+    def test_continuous_memory_skips_the_summariser_call(self):
+        messages = self._messages()
+        stats = _stats()
+        stub = StubLLM([])
+        with mock.patch.object(utils, "call_openai_server", new=stub):
+            out, did, index = maybe_compact(
+                messages, "http://localhost:1", "test-model", None, 30, stats,
+                token_limit=10, current_tokens=50,
+                console=ui.Console(stream=io.StringIO(), color=False, unicode=False),
+                strategy="continuous_memory")
+        self.assertTrue(did)
+        self.assertEqual(index, 1)
+        self.assertEqual(len(stub.calls), 0)
+        self.assertEqual(stats["llm_calls"], 0)
+        self.assertEqual(out[0]["content"], "SYSTEM")
+        self.assertIn("CONTINUOUS MEMORY CHECKPOINT", out[1]["content"])
+        self.assertEqual(out[-1]["content"], "current question")
+
     def test_a_failing_strategy_degrades_to_the_summary(self):
         messages = self._messages()
         stats = _stats()
@@ -249,6 +271,124 @@ class MaybeCompactStrategyTest(unittest.TestCase):
         self.assertTrue(did)
         # system + summary + the in-flight turn (the failed strategy adds none)
         self.assertEqual(len(out), 3)
+
+
+class ContinuousMemoryTest(_AdvancedCase):
+    def _log(self, session):
+        return continuous_memory.MemoryLog(os.path.join(
+            session.session_dir, continuous_memory.LOG_FILENAME))
+
+    def test_tools_and_prompt_are_registered_from_the_start(self):
+        session = self.new_session(compaction_strategy="continuous_memory")
+        for name in ("memory_search", "memory_read", "memory_tail"):
+            self.assertIn(name, session.tools_dict)
+            self.assertIn(name, [t["function"]["name"]
+                                 for t in session.llm_tools])
+        self.assertIn("CONTINUOUS MEMORY MODE",
+                      session.messages[0]["content"])
+        plain = self.new_session(compaction_strategy="summarise")
+        self.assertNotIn("memory_search", plain.tools_dict)
+        self.assertNotIn("CONTINUOUS MEMORY MODE",
+                         plain.messages[0]["content"])
+
+    def test_messages_are_logged_and_searchable_readable(self):
+        session = self.new_session(compaction_strategy="continuous_memory")
+        session.messages.append({"role": "user",
+                                 "content": "remember the alpha needle"})
+        stub = StubLLM([("answer mentions beta needle", [], USAGE)])
+        with mock.patch.object(utils, "call_openai_server", new=stub):
+            session._step()
+        log = self._log(session)
+        self.assertGreaterEqual(log.count(), 3)
+        search = session.tools_dict["memory_search"]["function"]
+        result = search("alpha needle")
+        self.assertIn("remember the alpha needle", result)
+        entry_id = int(result.split("#", 1)[1].split()[0])
+        read = session.tools_dict["memory_read"]["function"]
+        full = read(entry_id)
+        self.assertIn("remember the alpha needle", full)
+        self.assertIn("chars 0..", full)
+        # A character range continues rather than repeating the start.
+        paged = read(entry_id, offset=8, max_chars=8)
+        self.assertIn("the alpha", paged)
+        tail = session.tools_dict["memory_tail"]["function"](limit=2)
+        self.assertIn("answer mentions beta needle", tail)
+
+    def test_rollover_pages_without_an_llm_summary_call_and_keeps_full_log(self):
+        session = self.new_session(max_context_tokens=1,
+                                   compaction_strategy="continuous_memory")
+        huge = "old-output-" + ("X" * 4000)
+        session.messages = [
+            {"role": "system", "content": "S"},
+            {"role": "user", "content": "old question"},
+            {"role": "assistant", "content": "old answer"},
+            {"role": "tool", "tool_call_id": "t1", "content": huge},
+            {"role": "user", "content": "current question"},
+        ]
+        stub = StubLLM([("Done now.", [], USAGE)])
+        with mock.patch.object(utils, "call_openai_server", new=stub):
+            session._step()
+        # No summariser request was made: the only LLM call is the real step.
+        self.assertEqual(len(stub.calls), 1)
+        self.assertEqual(session.total_usage["llm_calls"], 1)
+        self.assertEqual(session.history_index, 1)
+        self.assertEqual(session.messages[0]["content"], "S")
+        checkpoint = session.messages[1]["content"]
+        self.assertIn("CONTINUOUS MEMORY CHECKPOINT", checkpoint)
+        self.assertIn("Entries 1..", checkpoint)
+        self.assertEqual(session.messages[-2]["content"], "current question")
+        self.assertEqual(session.messages[-1]["content"], "Done now.")
+        # The old huge tool output is gone from the active prompt but intact in
+        # the append-only log and retrievable in full.
+        self.assertNotIn(huge, [m.get("content") for m in session.messages])
+        log = self._log(session)
+        self.assertIn(huge, [m.get("message", {}).get("content")
+                             for m in log.entries])
+        result = session.tools_dict["memory_search"]["function"]("old-output-")
+        self.assertIn("#", result)
+        entry_id = int(result.split("#", 1)[1].split()[0])
+        full = session.tools_dict["memory_read"]["function"](entry_id)
+        self.assertIn(huge, full)
+        # Rollover is recorded as a checkpoint turn, not a summary turn.
+        self.assertTrue(any("paged to continuous memory" in record.get("what", "")
+                            for record in session.summary))
+
+    def test_restore_keeps_the_existing_log_without_duplicate_entries(self):
+        session = self.new_session(compaction_strategy="continuous_memory")
+        session.messages.append({"role": "user",
+                                 "content": "persist this unique token"})
+        session._persist()
+        before = self._log(session).count()
+
+        args = make_args(self.workdir, self.cache_dir)
+        args.compaction_strategy = "continuous_memory"
+        restored = AgentSession(args, console=self.console())
+        self.assertTrue(restored.restore_previous_session(session.session_dir))
+        result = restored.tools_dict["memory_search"]["function"](
+            "persist this unique token")
+        self.assertIn("persist this unique token", result)
+        restored._persist()
+        self.assertEqual(self._log(restored).count(), before)
+
+    def test_prompt_cut_does_not_shrink_the_continuous_memory_log(self):
+        session = self.new_session(
+            compaction_strategy="continuous_memory", prompt_cut_tokens=200,
+            prompt_cut_old_tool_chars=100, prompt_cut_mode="stable")
+        full = "F" * 4000
+        session.messages.extend([
+            {"role": "assistant", "content": "", "tool_calls": [
+                tool_call("c1", "read_file", {"file_path": "x"})]},
+            {"role": "tool", "tool_call_id": "c1", "content": full},
+        ])
+        stub = StubLLM([("done", [], USAGE)])
+        with mock.patch.object(utils, "call_openai_server", new=stub):
+            session._step()
+        sent_tool = next(m for m in stub.calls[0]
+                         if m.get("tool_call_id") == "c1")
+        self.assertLess(len(sent_tool["content"]), len(full))
+        log = self._log(session)
+        self.assertIn(full, [m.get("message", {}).get("content")
+                             for m in log.entries])
 
 
 class CompactionStrategyEndToEndTest(_AdvancedCase):

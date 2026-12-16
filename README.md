@@ -95,7 +95,7 @@ given a reference implementation.
 | `--runtime-strategy NAME` | `normal` | `normal`, `prompt-change` or `prompt-change-plan`: recover after 3 consecutive failures of the same call/tool |
 | `--scratchpad` | off | give the agent a free-form `.mini/SCRATCHPAD.md` (plus further scratch files) for thoughts, plans and learnings |
 | `--dynamic-todo-tracking` | off | give the agent a structured session-local todo list (`todo_write` / `todo_update` / `todo_list`), independent of plan mode and the scratchpad |
-| `--compaction-strategy NAME` | `summarise` | `summarise`, `predict-files` or `predict-messages` |
+| `--compaction-strategy NAME` | `summarise` | `summarise`, `predict-files`, `predict-messages` or `continuous_memory` |
 | `--prompt-cut-tokens N` | 0 (off) | per-request prompt budget in estimated tokens; clips tool outputs (and, at the budget, large messages) without mutating persisted history |
 | `--prompt-cut-mode MODE` | `stable` | `stable`: clip each message once and keep earlier prompts byte-identical for vLLM prefix-cache reuse; `sliding`: re-clip outputs as they age (more recent detail, more cache misses) |
 | `--prompt-cut-keep-tool-messages N` | 4 | how many recent tool outputs are kept at the recent cap (`sliding`) or spared first during a hard budget reset (`stable`) |
@@ -533,19 +533,29 @@ waiting on) is kept verbatim after the summary. So a compaction that fires just 
 instruction cannot swallow it — the model still answers what you asked, and the turn stays in
 the session file, in `/history` and in a later restore.
 
-`--compaction-strategy` chooses what else survives besides the summary:
+`--compaction-strategy` chooses how history is handled at the context budget:
 
-| Strategy | Messages after compaction |
+| Strategy | Messages after rollover |
 | --- | --- |
 | `summarise` (default) | `system`, `summary`, `plan`, `current turn` |
 | `predict-files` | `system`, `summary`, predicted read-only tool calls + results, `plan`, `current turn` |
 | `predict-messages` | `system`, `summary`, original messages the model names by index, `plan`, `current turn` |
+| `continuous_memory` | `system`, deterministic checkpoint, `plan`, `current turn` — **no summary call** |
 
 `predict-files` asks the model which files it needs to re-read and executes only the read-only
 tools (`read_file`, `grep`, `glob`) it predicts; `predict-messages` asks for a JSON array of
 0-based message indexes to keep verbatim. Both predictions are one extra tool-free (or
 read-only-tool) LLM call, are billed normally, and are capped so they cannot refill the context
 they just freed. A failed prediction degrades to the plain summary.
+
+`continuous_memory` does not summarise or discard history. Every message is appended in full
+(before prompt cutting clips the request copy) to the session's append-only
+`continuous_memory.jsonl` log. When the transcript reaches the context budget, older turns are
+paged out of the active prompt and replaced with a checkpoint; no summariser LLM call is made.
+The `memory_search`, `memory_read` and `memory_tail` tools are registered from the start of the
+session so the model can retrieve exact old decisions, commands, tool outputs and errors on
+demand. The log survives compaction and session restore, and `/reset` does not delete entries
+from it.
 
 Because a rollover leaves no trace in the transcript (the old turns really are gone), the
 console says in plain terms what happened — all of it without `--verbose`:
