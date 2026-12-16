@@ -77,6 +77,13 @@ full stored transcript estimate versus the model/compaction context budget
 - vLLM's prefix cache is fully invalidated by compaction itself (unavoidable),
   and a fresh stable prefix starts from the compacted transcript.
 
+With `--compaction-strategy continuous_memory`, rollover pages old turns to the
+append-only `continuous_memory.jsonl` log instead of summarising them. The log
+receives every full message before prompt cutting clips the request copy, so
+prompt cutting never shrinks what `memory_search`/`memory_read` can retrieve.
+The rollover clears prompt-cut state and invalidates the prefix cache in the
+same way as a summary rollover.
+
 The server-reported prompt-token count of a clipped request describes only the
 clipped request, so it is not used for compaction/context projection; the
 projection uses the full-transcript estimate while cutting is active.

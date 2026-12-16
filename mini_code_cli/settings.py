@@ -116,7 +116,7 @@ def _specs():
         SettingSpec("nudge-limit", "nudge_limit", "int", 1),
         SettingSpec("compaction-strategy", "compaction_strategy", "choice",
                     compaction_mod.DEFAULT_COMPACTION_STRATEGY,
-                    choices=compaction_mod.strategy_choices()),
+                    choices=compaction_mod.strategy_choices(), cache="tools"),
         SettingSpec("enable-shell", "enable_shell", "bool", False,
                     cache="tools"),
         SettingSpec("enable-subagents", "enable_subagents", "bool", False,

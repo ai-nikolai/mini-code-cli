@@ -34,7 +34,7 @@ from .tokens import CHARS_PER_TOKEN
 
 def system_prompt(tools_dict=None, allowed_dir=None, plan_mode=False, skills_dir=None,
                   session_dir=None, scratchpad_path=None, scratchpad_dir=None,
-                  open_plan_path=None, todo_path=None):
+                  open_plan_path=None, todo_path=None, continuous_memory=False):
     """
     Takes a list of tool names and returns a system prompt string.
 
@@ -87,6 +87,8 @@ def system_prompt(tools_dict=None, allowed_dir=None, plan_mode=False, skills_dir
         scratchpad_prompt = "\n" + scratchpad_instructions(scratchpad_path,
                                                             scratchpad_dir)
     todo_prompt = "\n" + todo_instructions(todo_path) if todo_path else ""
+    memory_prompt = ("\n" + continuous_memory_instructions()
+                     if continuous_memory else "")
 
     # The closing "do not create extra .md files" rule has an explicit
     # exception for the agent-owned files this run advertises.
@@ -99,7 +101,7 @@ def system_prompt(tools_dict=None, allowed_dir=None, plan_mode=False, skills_dir
 
     prompt = f"""
 {base_prompt}
-{tool_descriptions}{end_prompt}{allowed_dir_prompt}{plan_mode_prompt}{scratchpad_prompt}{todo_prompt}{skills_prompt}
+{tool_descriptions}{end_prompt}{allowed_dir_prompt}{plan_mode_prompt}{scratchpad_prompt}{todo_prompt}{skills_prompt}{memory_prompt}
 Important: Follow the user instruction. Do not create additional .md files (unless asked to do so).{extra_files_note} Do not create unit tests (unless asked to do so), etc.
 """
     return prompt.strip()
@@ -204,6 +206,25 @@ def todo_instructions(todo_path):
         "- Update the list as work progresses instead of relying on prose. It "
         "is working state stored in the session cache, not a project file.\n"
         f"(Store: {todo_path})"
+    )
+
+
+def continuous_memory_instructions():
+    """The extra system-prompt block when continuous memory is enabled.
+
+    The log is the complete append-only history; compaction pages older turns
+    out of the active prompt without summarising them away. The retrieval tools
+    let the model fetch exact old entries instead of relying on a paraphrase.
+    """
+    return (
+        "CONTINUOUS MEMORY MODE: Every message is kept in an append-only "
+        "session log. When the active transcript would exceed the context "
+        "budget, older turns are paged out and replaced by a checkpoint rather "
+        "than summarized. Use memory_search(query) to find old decisions, "
+        "commands, file contents or errors, memory_read(entry_id, offset, "
+        "max_chars) to read an entry in full, and memory_tail(limit) for the "
+        "newest entries. The current plan and in-flight turn stay in the "
+        "active prompt; retrieve older details only when needed."
     )
 
 
