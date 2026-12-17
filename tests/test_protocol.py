@@ -285,6 +285,50 @@ class ProtocolModeTest(unittest.TestCase):
             proc.close()
             llm.close()
 
+    def test_always_allow_updates_settings_and_suppresses_later_prompts(self):
+        first = os.path.join(self.tmp, "first.txt")
+        second = os.path.join(self.tmp, "second.txt")
+        llm = _MockLLM([
+            {"kind": "tool_call", "call_id": "call-1", "name": "write_file",
+             "arguments": json.dumps({"file_path": first,
+                                      "content": "one"})},
+            {"kind": "tool_call", "call_id": "call-2", "name": "write_file",
+             "arguments": json.dumps({"file_path": second,
+                                      "content": "two"})},
+            {"text": "all done"},
+        ])
+        proc = ProtocolProcess(
+            llm.url, self.tmp,
+            extra_args=["--ask-permission", "--auto-mode"])
+        try:
+            proc.read_until(lambda e: e.get("type") == "ready")
+            proc.send({"type": "prompt", "id": "u1", "text": "do both"})
+            events = proc.read_until(
+                lambda e: e.get("type") == "permission.request")
+            perm = events[-1]
+            proc.send({"type": "response", "id": perm["id"],
+                       "value": "always"})
+            events = proc.read_until(lambda e: e.get("type") == "turn.end")
+            permission_events = [e for e in proc.events
+                                 if e["type"] == "permission.request"]
+            self.assertEqual(len(permission_events), 1)
+            for path, text in ((first, "one"), (second, "two")):
+                with open(path, "r", encoding="utf-8") as handle:
+                    self.assertEqual(handle.read(), text)
+            state = [e for e in proc.events if e["type"] == "state"][-1]
+            self.assertEqual(state["state"]["permissions"], "sudo")
+            proc.send({"type": "command", "id": "s1",
+                       "command": "settings.list"})
+            result = proc.read_until(
+                lambda e: e.get("type") == "result"
+                and e.get("id") == "s1")[-1]
+            rows = {row["name"]: row["value"] for row in result["settings"]}
+            self.assertEqual(rows["sudo"], "on")
+            self.assertEqual(rows["ask-permission"], "off")
+        finally:
+            proc.close()
+            llm.close()
+
     def test_cancel_in_flight_stream_and_continue(self):
         release = threading.Event()
 

@@ -116,6 +116,7 @@ class ProtocolConsole(ui.Console):
         self._cancel_event = threading.Event()
         self._counter = 0
         self._command_handler = None
+        self._always_allow_handler = None
         self._parent_console = None
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
@@ -139,6 +140,9 @@ class ProtocolConsole(ui.Console):
 
     def set_command_handler(self, handler):
         self._command_handler = handler
+
+    def set_always_allow_handler(self, handler):
+        self._always_allow_handler = handler
 
     def set_busy(self, busy):
         with self._busy_lock:
@@ -543,6 +547,15 @@ class ProtocolConsole(ui.Console):
             "id": rid, "name": name, "params": params,
             "params_text": params_str or "",
             "shell_cmd": shell_cmd, "tier": tier, "reason": reason})
+        if isinstance(value, str) and value.strip().lower() in (
+                "always", "always_allow", "always-allow"):
+            handler = getattr(self, "_always_allow_handler", None)
+            if handler is not None:
+                try:
+                    handler()
+                except Exception:
+                    pass
+            return True
         if isinstance(value, str):
             return value.strip().lower() in ("y", "yes", "allow", "true", "1")
         return bool(value)
@@ -749,6 +762,14 @@ def _make_session(args, console):
         def __init__(self, args, console):
             super().__init__(args, console=console, defer_model=True)
             console.set_command_handler(self._handle_protocol_command)
+            console.set_always_allow_handler(self._protocol_always_allow)
+
+        def _protocol_always_allow(self):
+            """Apply Always allow immediately: stop future prompts, keep DENY."""
+            self._apply_settings(
+                {"sudo": "on", "ask-permission": "off"},
+                confirm_cache=False, announce=False)
+            self.emit_state()
 
         # -- startup -------------------------------------------------------
 
