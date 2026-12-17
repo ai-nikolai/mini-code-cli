@@ -1133,6 +1133,9 @@ class Console:
         afterwards. For a normal console it simply operates on ``self``.
         """
         console = self.parent_console if self.parent_console is not None else self
+        handler = getattr(console, "_protocol_permission", None)
+        if handler is not None:
+            return handler(name, params_str, shell_cmd, tier, reason)
         console.clear_transient()
         lines = [f"Permission needed for tool: {name}",
                  f"Parameters : {params_str}"]

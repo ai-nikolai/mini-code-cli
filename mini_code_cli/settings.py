@@ -643,6 +643,8 @@ def interactive_startup(args):
     A one-shot ``--prompt`` run, a non-TTY (pipes, CI) and ``--no-settings``
     must never block on input.
     """
+    if getattr(args, "protocol", False) or getattr(args, "list_sessions", False):
+        return False
     return (args.prompt is None and sys.stdin.isatty()
             and not getattr(args, "no_settings", False))
 
