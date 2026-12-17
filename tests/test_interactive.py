@@ -98,7 +98,10 @@ class _SessionCase(unittest.TestCase):
         directory = self.session_dir(session)
         texts = {}
         for name in sorted(os.listdir(directory)):
-            with open(os.path.join(directory, name), "r", encoding="utf-8") as f:
+            path = os.path.join(directory, name)
+            if not os.path.isfile(path):
+                continue
+            with open(path, "r", encoding="utf-8") as f:
                 texts[name] = f.read()
         return texts
 
