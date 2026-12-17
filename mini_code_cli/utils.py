@@ -7,9 +7,12 @@ import time
 #: ``text``, ``json()`` and ``raise_for_status()`` -- so mini-code has no
 #: required third-party dependency. It started as the fallback for bare
 #: benchmark images; it is now the only path.
+import queue
 import socket
+import threading
 import urllib.error
 import urllib.request
+from contextlib import closing
 
 class RequestException(Exception):
     """Stand-in for ``requests.exceptions.RequestException``."""
@@ -271,6 +274,86 @@ def _parse_completion_payload(body):
     }, reasoning_content
 
 
+def _abort_handle(handle):
+    """Close a response and its socket, unblocking a reader thread."""
+    try:
+        sock = handle.fp.raw._sock
+    except Exception:
+        sock = None
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+    try:
+        handle.close()
+    except Exception:
+        pass
+
+
+def _read_with_cancel(handle, read_fn, cancel_check):
+    """Yield non-empty reads from ``read_fn`` while polling ``cancel_check``.
+
+    Reads run on a background thread using the connection's real timeout.
+    Short ``sock.settimeout`` polls used to be used here, but a timed-out
+    socket turns into an unreadable object in Python (``cannot read from
+    timed out object``) the next time the stream stalls between SSE chunks.
+    Polling a queue instead keeps the stream readable while still allowing a
+    cancelled request to abort promptly.
+    """
+    if cancel_check is None:
+        while True:
+            item = read_fn()
+            if not item:
+                return
+            yield item
+    items = queue.Queue()
+    stop = threading.Event()
+
+    def _reader():
+        try:
+            while not stop.is_set():
+                item = read_fn()
+                if not item:
+                    break
+                items.put(("data", item))
+        except BaseException as exc:  # noqa: BLE001 -- handed to the consumer
+            if not stop.is_set():
+                items.put(("error", exc))
+        finally:
+            items.put(("done", None))
+
+    thread = threading.Thread(
+        target=_reader, name="mini-code-llm-stream", daemon=True)
+    thread.start()
+    try:
+        while True:
+            if cancel_check():
+                raise LLMCancelled()
+            try:
+                kind, payload = items.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if kind == "data":
+                yield payload
+            elif kind == "error":
+                if cancel_check():
+                    raise LLMCancelled()
+                if isinstance(payload, LLMCancelled):
+                    raise payload
+                raise RequestException(str(payload)) from payload
+            else:
+                return
+    finally:
+        stop.set()
+        if thread.is_alive():
+            _abort_handle(handle)
+
+
 def _stream_chat_completion(url, headers, payload, timeout, on_delta,
                             cancel_check=None):
     """POST a streaming chat-completion request.
@@ -282,8 +365,8 @@ def _stream_chat_completion(url, headers, payload, timeout, on_delta,
 
     Handles both SSE (``text/event-stream``) and servers that ignore ``stream``
     and answer with a regular JSON body.  When ``cancel_check`` is given it is
-    polled while waiting for socket data (short read timeouts) so a client can
-    cancel an in-flight request promptly.
+    polled while waiting for stream data so a client can cancel an in-flight
+    request promptly without disturbing the socket timeout.
     """
     request = urllib.request.Request(
         url, data=json.dumps(payload).encode("utf-8"),
@@ -298,45 +381,21 @@ def _stream_chat_completion(url, headers, payload, timeout, on_delta,
     except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as error:
         raise RequestException(str(error)) from error
 
-    # Short read timeout after the connection is established so we can poll
-    # cancel_check instead of blocking for the full request timeout.
-    if cancel_check is not None:
-        try:
-            sock = handle.fp.raw._sock
-            sock.settimeout(0.25)
-        except Exception:
-            pass
-
     def _read_lines():
-        while True:
-            if cancel_check is not None and cancel_check():
-                raise LLMCancelled()
-            try:
-                raw_line = handle.readline()
-            except (socket.timeout, TimeoutError):
-                continue
-            except OSError as exc:
-                if cancel_check is not None and cancel_check():
-                    raise LLMCancelled()
-                raise RequestException(str(exc)) from exc
-            if not raw_line:
-                return
-            yield raw_line
+        with closing(_read_with_cancel(
+                handle, handle.readline, cancel_check)) as lines:
+            for raw_line in lines:
+                yield raw_line
 
     content_type = (handle.headers.get("Content-Type") or "").lower()
     if "application/json" in content_type:
         try:
             chunks = []
-            while True:
-                if cancel_check is not None and cancel_check():
-                    raise LLMCancelled()
-                try:
-                    piece = handle.read(65536)
-                except (socket.timeout, TimeoutError):
-                    continue
-                if not piece:
-                    break
-                chunks.append(piece)
+            with closing(_read_with_cancel(
+                    handle, lambda: handle.read(65536),
+                    cancel_check)) as pieces:
+                for piece in pieces:
+                    chunks.append(piece)
             body = b"".join(chunks)
             response = _Response(getattr(handle, "status", 200), body)
             response.url = url

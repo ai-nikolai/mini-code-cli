@@ -331,6 +331,45 @@ class ProtocolModeTest(unittest.TestCase):
             proc.close()
             llm.close()
 
+    def test_slow_stream_gaps_do_not_break_cancel_polling(self):
+        # A stalled SSE stream used to turn the socket unreadable after a
+        # short poll timeout ("cannot read from timed out object").
+        class Slow(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", 0))
+                self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                for piece in ("slow", " but ", "fine"):
+                    time.sleep(0.4)
+                    self.wfile.write(
+                        ("data: " + json.dumps({"choices": [{"delta": {
+                            "content": piece}}]}) + "\n\n").encode())
+                    self.wfile.flush()
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        deltas = []
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}/v1/chat/completions"
+            response, parsed = utils._stream_chat_completion(
+                url, {"Content-Type": "application/json"}, {"messages": []},
+                10, lambda kind, text: deltas.append(text),
+                cancel_check=lambda: False)
+            self.assertIsNone(response)
+            self.assertEqual(parsed[0], "slow but fine")
+            self.assertEqual(deltas, ["slow", " but ", "fine"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_streaming_falls_back_when_server_ignores_stream(self):
         # Directly exercise call_openai_server against a non-stream JSON reply.
         llm = _MockLLM([{"text": "ignored"}])
