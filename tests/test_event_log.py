@@ -94,6 +94,76 @@ class EventLogUnitTest(unittest.TestCase):
         self.assertEqual(events[-1]["seq"], 3)
 
 
+def _write_events_raw(directory, text):
+    with open(os.path.join(directory, event_log.EVENT_LOG_FILENAME), "w",
+              encoding="utf-8") as handle:
+        handle.write(text)
+
+
+class EventLogReviewTest(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.directory, ignore_errors=True)
+
+    def test_redaction_reserved_fields_mode_and_newline_recovery(self):
+        os.environ["MINI_TEST_SECRET_TOKEN"] = "env-token-123456789"
+        try:
+            log = event_log.EventLog(
+                self.directory, secrets=["sk-active-secret-123456"])
+            log.emit(
+                "custom", type="overridden", seq=999, ts=1.0,
+                note="auth Bearer abcdefgh and "
+                     "https://user:pass@example.com/x?token=secret",
+                server_url="https://user:pass@example.com/v1?api_key=leak",
+                nested={"text": "key sk-active-secret-123456 "
+                                "env-token-123456789"})
+            blob = log.record_message({
+                "role": "user",
+                "content": "sk-active-secret-123456 env-token-123456789 "
+                           "https://u:p@host/path?token=abc",
+            })
+            with open(os.path.join(self.directory,
+                                   event_log.EVENT_LOG_FILENAME),
+                      encoding="utf-8") as handle:
+                raw = handle.read()
+            for leaked in ("sk-active-secret-123456", "env-token-123456789",
+                           "user:pass", "token=secret", "api_key=leak",
+                           "abcdefgh"):
+                self.assertNotIn(leaked, raw)
+            events = event_log.load_events(self.directory)
+            event = events[-1]
+            self.assertEqual(event["type"], "custom")
+            self.assertEqual(event["seq"], 1)
+            stored_blob = event_log.load_blob(self.directory, blob)
+            self.assertNotIn("sk-active-secret", json.dumps(stored_blob))
+            self.assertNotIn("token=abc", json.dumps(stored_blob))
+            mode = os.stat(os.path.join(
+                self.directory, event_log.EVENT_LOG_FILENAME)).st_mode & 0o777
+            self.assertEqual(mode, 0o600)
+            # Truncated final line gets a newline before the next event.
+            _write_events_raw(self.directory, '{"type": "broken"')
+            again = event_log.EventLog(self.directory)
+            again.emit("after")
+            with open(os.path.join(self.directory,
+                                   event_log.EVENT_LOG_FILENAME),
+                      encoding="utf-8") as handle:
+                lines = handle.read().splitlines()
+            self.assertEqual(lines[0], '{"type": "broken"')
+            self.assertEqual(json.loads(lines[1])["type"], "after")
+            self.assertEqual(json.loads(lines[1])["seq"], 1)
+        finally:
+            os.environ.pop("MINI_TEST_SECRET_TOKEN", None)
+
+    def test_blob_write_failure_returns_none(self):
+        log = event_log.EventLog(self.directory)
+        with mock.patch("mini_code_cli.event_log.os.makedirs",
+                        side_effect=OSError("disk full")):
+            self.assertIsNone(log.put_blob({"role": "user", "content": "x"}))
+        self.assertIn("disk full", log.last_error or "")
+
+
 class SessionEventLogTest(unittest.TestCase):
     def setUp(self):
         self.workdir = tempfile.mkdtemp()
@@ -203,6 +273,64 @@ class SessionEventLogTest(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         with open(cli_out, "r", encoding="utf-8") as handle:
             self.assertEqual(len([l for l in handle if l.strip()]), 2)
+
+    def test_export_exact_strips_earlier_reasoning_and_reports_missing_blobs(self):
+        session_dir = tempfile.mkdtemp(dir=self.cache_dir)
+        log = event_log.EventLog(session_dir)
+        messages = [
+            {"role": "system", "content": "sys"},
+            {"role": "assistant", "content": "old",
+             "reasoning_content": "earlier reasoning"},
+            {"role": "user", "content": "new"},
+        ]
+        log.log_llm_request("main", messages, model="m", segment=0)
+        req = [e for e in event_log.load_events(session_dir)
+               if e["type"] == "llm_request"][-1]
+        log.log_llm_response(req["request_id"], "main", content="reply",
+                             reasoning_content="new reasoning", usage=USAGE,
+                             ok=True, finish_reason="stop")
+        records = training.export_exact(session_dir, include_reasoning=False)
+        self.assertEqual(len(records), 1)
+        self.assertNotIn("reasoning_content",
+                         json.dumps(records[0]["messages"]))
+        # Missing message blob: request skipped with a warning in the summary.
+        bad_msgs = [{"role": "user", "content": "lost"}]
+        log.log_llm_request("main", bad_msgs, model="m", segment=0)
+        reqs = [e for e in event_log.load_events(session_dir)
+                if e["type"] == "llm_request"]
+        second = reqs[-1]
+        log.log_llm_response(second["request_id"], "main", content="ok",
+                             usage=USAGE, ok=True, finish_reason="stop")
+        os.unlink(os.path.join(session_dir, event_log.BLOB_DIRNAME,
+                               second["message_hashes"][0] + ".json"))
+        out = os.path.join(self.workdir, "out.jsonl")
+        summary = training.export_session(session_dir, out, mode="exact")
+        self.assertEqual(summary["examples"], 1)
+        self.assertEqual(summary["stats"]["skipped_missing_blobs"], 1)
+        self.assertTrue(summary["warnings"])
+
+    def test_transcript_include_failed_and_choose_mode_fallback(self):
+        session_dir = tempfile.mkdtemp(dir=self.cache_dir)
+        user = {"role": "user", "content": "hi"}
+        empty_assistant = {"role": "assistant", "content": ""}
+        persistence.save_history(
+            [{"role": "system", "content": "sys"}, user, empty_assistant],
+            self.cache_dir, os.path.basename(session_dir), 0)
+        persistence.save_summary(
+            [{"turn": 1, "what": "assistant (no response)", "history_file": 0,
+              "index": 2}], self.cache_dir, os.path.basename(session_dir))
+        self.assertEqual(training.export_transcript(session_dir), [])
+        self.assertEqual(
+            len(training.export_transcript(session_dir, include_failed=True)), 1)
+        log = event_log.EventLog(session_dir)
+        log.log_llm_request("plan_author", [user], model="m", segment=0)
+        req = [e for e in event_log.load_events(session_dir)
+               if e["type"] == "llm_request"][-1]
+        log.log_llm_response(req["request_id"], "plan_author", content="plan",
+                             usage=USAGE, ok=True, finish_reason="stop")
+        # Auxiliary-only responses do not make auto mode choose exact.
+        self.assertEqual(training.choose_mode(session_dir, "auto"),
+                         "transcript")
 
     def test_mid_session_settings_change_is_logged(self):
         args = make_args(self.workdir, self.cache_dir, api_key="sk-secret-xyz")

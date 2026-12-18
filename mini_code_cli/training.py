@@ -33,7 +33,8 @@ from . import persistence
 #: Prompt/synthetic sources excluded from reconstructed transcripts by default.
 SYNTHETIC_SOURCES = frozenset({
     "system", "plan", "plan_review", "plan_verify", "nudge", "recovery",
-    "compaction_summary", "compaction_predicted_files",
+    "compaction_summary", "compaction_checkpoint",
+    "compaction_predicted_files",
     "compaction_predicted_messages", "compaction_extra", "image_note",
     "agent_md", "preserved", "kept_tail", "loop_injected",
 })
@@ -51,6 +52,7 @@ _LEGACY_PREFIXES = (
     "The current goal / latest user instruction (from CURRENT_GOAL.md):",
     "Your open-plan document (from .mini/PLAN.md):",
     "This is a continuation nudge",
+    "CONTINUOUS MEMORY CHECKPOINT",
 )
 
 
@@ -148,30 +150,37 @@ def _strip_leading_overlap(previous_messages, new_messages):
 
 def export_exact(session_dir, *, include_aux=False, include_failed=False,
                  exclude_compacted=False, include_reasoning=True,
-                 materialize_images=False):
+                 materialize_images=False, stats=None):
     session_dir = os.path.abspath(str(session_dir))
     session_id = os.path.basename(session_dir.rstrip(os.sep))
+    if stats is None:
+        stats = {}
+    stats.setdefault("skipped_missing_blobs", 0)
+    stats.setdefault("skipped_missing_responses", 0)
     events = event_log.load_events(session_dir)
     _, by_hash, _ = _provenance_from_events(events)
-    requests = {}
+    requests = []
     responses = {}
     for event in events:
         if event.get("type") == "llm_request":
-            request_id = event.get("request_id")
-            if request_id:
-                requests[request_id] = event
+            requests.append(event)
         elif event.get("type") == "llm_response":
             request_id = event.get("request_id")
             if request_id:
-                responses[request_id] = event
+                responses.setdefault(request_id, []).append(event)
     records = []
-    for request_id, request in requests.items():
+    for request in requests:
+        request_id = request.get("request_id")
+        if not request_id:
+            continue
         purpose = request.get("purpose") or "main"
         if not include_aux and purpose != "main":
             continue
-        response = responses.get(request_id)
-        if response is None:
+        response_list = responses.get(request_id) or []
+        if not response_list:
+            stats["skipped_missing_responses"] += 1
             continue
+        response = response_list.pop(0)
         if not include_failed:
             if not response.get("ok", True):
                 continue
@@ -182,7 +191,16 @@ def export_exact(session_dir, *, include_aux=False, include_failed=False,
                 continue
         messages = event_log.load_request_messages(session_dir, request)
         if len(messages) != int(request.get("message_count", len(messages))):
+            stats["skipped_missing_blobs"] += 1
             continue
+        if not include_reasoning:
+            cleaned_messages = []
+            for item in messages:
+                if isinstance(item, dict):
+                    item = dict(item)
+                    item.pop("reasoning_content", None)
+                cleaned_messages.append(item)
+            messages = cleaned_messages
         hashes = request.get("message_hashes") or []
         synthetic = set()
         for digest in hashes:
@@ -243,7 +261,11 @@ def export_exact(session_dir, *, include_aux=False, include_failed=False,
 
 def export_transcript(session_dir, *, include_reasoning=True,
                       include_aux=False, include_failed=False,
-                      exclude_compacted=False, materialize_images=False):
+                      exclude_compacted=False, materialize_images=False,
+                      stats=None):
+    if stats is None:
+        stats = {}
+    stats.setdefault("skipped_missing_blobs", 0)
     session_dir = os.path.abspath(str(session_dir))
     session_id = os.path.basename(session_dir.rstrip(os.sep))
     events = event_log.load_events(session_dir)
@@ -295,11 +317,9 @@ def export_transcript(session_dir, *, include_reasoning=True,
             continue
         content = message.get("content") or ""
         tool_calls = message.get("tool_calls") or []
-        if not content and not tool_calls:
+        if not content and not tool_calls and not include_failed:
             continue
         if not include_aux and source != "assistant":
-            continue
-        if not include_failed and not content and not tool_calls:
             continue
         digest = event_log.digest_json(message)
         request_id = request_for_hash.get(digest)
@@ -351,8 +371,25 @@ def choose_mode(session_dir, mode="auto"):
     if mode in ("exact", "transcript"):
         return mode
     events = event_log.load_events(session_dir)
-    if any(ev.get("type") == "llm_response" for ev in events):
-        return "exact"
+    responses = {}
+    for event in events:
+        if event.get("type") == "llm_response" and event.get("request_id"):
+            responses.setdefault(event["request_id"], []).append(event)
+    for event in events:
+        if event.get("type") != "llm_request":
+            continue
+        if (event.get("purpose") or "main") != "main":
+            continue
+        request_id = event.get("request_id")
+        candidates = responses.get(request_id) or []
+        if not candidates:
+            continue
+        response = candidates[0]
+        if (response.get("ok", True)
+                and response.get("finish_reason") != "length"
+                and (response.get("content")
+                     or response.get("tool_calls"))):
+            return "exact"
     return "transcript"
 
 
@@ -362,20 +399,21 @@ def export_session(session_ref, out_path, *, cache_dir=None, mode="auto",
                    materialize_images=False):
     session_dir = resolve_session_path(session_ref, cache_dir)
     chosen = choose_mode(session_dir, mode)
+    stats = {}
     if chosen == "exact":
         records = export_exact(
             session_dir, include_aux=include_aux,
             include_failed=include_failed,
             exclude_compacted=exclude_compacted,
             include_reasoning=include_reasoning,
-            materialize_images=materialize_images)
+            materialize_images=materialize_images, stats=stats)
     else:
         records = export_transcript(
             session_dir, include_aux=include_aux,
             include_failed=include_failed,
             exclude_compacted=exclude_compacted,
             include_reasoning=include_reasoning,
-            materialize_images=materialize_images)
+            materialize_images=materialize_images, stats=stats)
     lines = [event_log.canonical_json(record) for record in records]
     payload = "".join(line + "\n" for line in lines)
     if out_path == "-":
@@ -388,9 +426,19 @@ def export_session(session_ref, out_path, *, cache_dir=None, mode="auto",
             os.makedirs(parent, exist_ok=True)
         with open(out_path, "w", encoding="utf-8") as handle:
             handle.write(payload)
+    warnings = []
+    if stats.get("skipped_missing_blobs"):
+        warnings.append(
+            f"{stats['skipped_missing_blobs']} request(s) skipped because "
+            "message/tool blobs were missing or corrupt")
+    if stats.get("skipped_missing_responses"):
+        warnings.append(
+            f"{stats['skipped_missing_responses']} request(s) had no response")
     return {
         "session_dir": session_dir,
         "mode": chosen,
         "examples": len(records),
         "output": out_path,
+        "stats": stats,
+        "warnings": warnings,
     }

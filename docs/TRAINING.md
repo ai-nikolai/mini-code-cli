@@ -32,8 +32,8 @@ unchanged.
   * `permission` — tool name, params/shell command, safety tier/reason, granted;
   * `compaction` — old/new segment, strategy, trigger reason, summary blob
     hash, message hashes + aligned provenance sources (`system`, `preserved`,
-    `compaction_summary`, `compaction_predicted_files`/`messages`, `plan`,
-    `kept_tail`), counts;
+    `compaction_summary` or `compaction_checkpoint`,
+    `compaction_predicted_files`/`messages`, `plan`, `kept_tail`), counts;
   * `reset` — target turn/segment/index, removed files, archived blobs for
     discarded segments and any trimmed tail;
   * `session_end` — final history index, segment count, total usage.
@@ -42,8 +42,19 @@ unchanged.
   once and referenced by hash, so exact requests are preserved without
   duplicating the full transcript on every call.
 
-API keys are never written to the event log; settings snapshots only include a
-boolean `api_key_present`.
+`events.jsonl`, `event_blobs/*` and the lock file are created with mode
+`0600`. Before writing, a central redactor applies to events and blobs:
+
+* the active API key and secret-looking environment variable values
+  (`KEY`/`TOKEN`/`SECRET`/`PASSWORD`/`CREDENTIAL`) are replaced with
+  `[REDACTED]`;
+* bearer tokens are replaced with `Bearer [REDACTED]`;
+* URL userinfo and query/fragment tokens are stripped from URLs.
+
+Settings snapshots only include a boolean `api_key_present`. This is
+best-effort: arbitrary prompt/tool content, error text or credentials that do
+not match those patterns can still be recorded, so review exported training
+data before sharing it.
 
 ## Exporting fine-tuning data
 
@@ -88,6 +99,14 @@ Each output line is:
 Library API: `mini_code_cli.training.export_session(...)`,
 `export_exact(...)`, `export_transcript(...)`.
 
+`export_session` returns `stats` (`skipped_missing_blobs`,
+`skipped_missing_responses`) and a `warnings` list instead of silently
+dropping unreadable requests. `include_reasoning=False` strips
+`reasoning_content` from every exported message (including earlier turns), and
+transcript mode with `include_failed=True` keeps empty/failed assistant turns.
+Auto mode falls back to transcript unless the log has at least one usable main
+request/response pair.
+
 ### Compaction / prompt-shortening behaviour
 
 * **exact** mode emits one example per logged LLM call using the exact prompt
@@ -108,6 +127,14 @@ Library API: `mini_code_cli.training.export_session(...)`,
 Sub-agent child sessions live under
 `<parent-session>/subagents/<name>/<child-session-id>/` and have their own
 event log; export them separately if you want those trajectories too.
+
+## Storage
+
+The event log duplicates some data already in the history segment: assistant
+responses appear inline in `events.jsonl`, message blobs store exact request
+snapshots, and continuous-memory/prompt-cut variants add more blobs. For long
+sessions, archive or delete old session folders when you no longer need them;
+the original history files remain sufficient for restoring sessions.
 
 ## Legacy sessions
 

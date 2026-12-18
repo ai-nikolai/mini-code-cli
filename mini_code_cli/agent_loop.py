@@ -614,10 +614,18 @@ def maybe_compact(messages, server_url, model, api_key, llm_timeout, token_stats
         # ``--agent-md`` preamble is inserted as a user turn) are re-added
         # verbatim, before the summary, so a rollover cannot summarise them away.
         compacted.extend(dict(message) for message in (preserve or ()))
-        compacted.append({
+        uses_summary = True
+        if hasattr(compaction_mod, "uses_summary"):
+            try:
+                uses_summary = bool(compaction_mod.uses_summary(strategy))
+            except Exception:
+                uses_summary = True
+        summary_message = {
             "role": "user",
             "content": f"Here is a summary of our earlier conversation so far:\n{summary}",
-        })
+        }
+        if uses_summary:
+            compacted.append(summary_message)
 
         # Strategy-specific context goes right after the summary and before the
         # plan and the in-flight turn: system, summary, predicted tools/messages,
@@ -670,7 +678,10 @@ def maybe_compact(messages, server_url, model, api_key, llm_timeout, token_stats
                 if system_content:
                     sources.append("system")
                 sources.extend(["preserved"] * len(preserve or ()))
-                sources.append("compaction_summary")
+                if uses_summary:
+                    sources.append("compaction_summary")
+                else:
+                    sources.append("compaction_checkpoint")
                 if strategy == compaction_mod.PREDICT_FILES:
                     extra_source = "compaction_predicted_files"
                 elif strategy == compaction_mod.PREDICT_MESSAGES:
@@ -680,6 +691,10 @@ def maybe_compact(messages, server_url, model, api_key, llm_timeout, token_stats
                 sources.extend([extra_source] * len(extra))
                 sources.extend(["plan"] * plan_added)
                 sources.extend(["kept_tail"] * len(tail))
+                if len(sources) != len(compacted):
+                    # Keep provenance aligned with the actual compacted list.
+                    sources = (sources + ["unknown"] * len(compacted))[
+                        :len(compacted)]
                 message_hashes = event_log.record_messages(compacted)
                 event_log.emit(
                     "compaction",
@@ -689,7 +704,8 @@ def maybe_compact(messages, server_url, model, api_key, llm_timeout, token_stats
                     reason=reason,
                     old_message_count=len(messages),
                     new_message_count=len(compacted),
-                    summary_sha256=event_log.put_blob(summary),
+                    summary_sha256=(event_log.put_blob(summary)
+                                    if uses_summary else None),
                     summary_chars=len(summary),
                     preserved_count=len(preserve or ()),
                     extra_count=len(extra),
@@ -1123,7 +1139,8 @@ class AgentSession:
         # Record this session in --allowed-dir/.mini so a later
         # --load-last-session (or the interactive resume offer) can find it.
         self._save_last_session_pointer()
-        self.event_log = event_log_mod.EventLog(self.session_dir)
+        self.event_log = event_log_mod.EventLog(
+            self.session_dir, secrets=[self.api_key])
         self._emit_session_start(restored=False)
         self._session_started = True
 
@@ -1221,7 +1238,8 @@ class AgentSession:
             self._restore_usage_if_available(restore_directory)
             self.restored_session = True
             self._session_started = True
-            self.event_log = event_log_mod.EventLog(self.session_dir)
+            self.event_log = event_log_mod.EventLog(
+                self.session_dir, secrets=[self.api_key])
             self._emit_session_start(restored=True)
 
             # Continuing a session in place makes it the latest one again: keep
@@ -2380,10 +2398,15 @@ class AgentSession:
             "history_index": getattr(self, "history_index", 0),
         }
         try:
+            prior_events = event_log_mod.load_events(self.session_dir)
+            has_messages = any(
+                event.get("type") == "message" for event in prior_events)
             fields.update(self._event_config_fields())
             self.event_log.emit("session_start", **fields)
             self._event_log_ready = True
-            if not restored:
+            # Backfill message provenance for legacy/restored sessions only
+            # when the log has no message events yet (avoid duplicates).
+            if not restored or not has_messages:
                 persistent = {id(m) for m in self._persistent_messages}
                 for index, message in enumerate(self.messages):
                     if not isinstance(message, dict):
@@ -2392,9 +2415,18 @@ class AgentSession:
                         source = "system"
                     elif id(message) in persistent:
                         source = "agent_md"
+                    elif message.get("role") == "user":
+                        text = media.content_text(
+                            message.get("content") or "").lstrip()
+                        if text.startswith(
+                                "Here is a summary of our earlier conversation"):
+                            source = "compaction_summary"
+                        elif _is_loop_injected(message):
+                            source = "loop_injected"
+                        else:
+                            source = "user"
                     else:
-                        source = "user" if message.get("role") == "user" \
-                            else message.get("role", "unknown")
+                        source = message.get("role", "unknown")
                     self._log_message_at(index, message, source)
         except Exception:
             pass
@@ -2466,6 +2498,8 @@ class AgentSession:
         if not (self.event_log is not None and self._event_log_ready):
             return
         try:
+            if self.api_key:
+                self.event_log.add_secret(self.api_key)
             new_snapshot = self._event_settings_snapshot()
             changes = {}
             keys = set(old_snapshot or {}) | set(new_snapshot or {})

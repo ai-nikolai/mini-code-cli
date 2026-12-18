@@ -31,11 +31,75 @@ import tempfile
 import threading
 import time
 import uuid
+from urllib.parse import urlsplit, urlunsplit
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None
 
 EVENT_LOG_FILENAME = "events.jsonl"
 BLOB_DIRNAME = "event_blobs"
 EVENT_LOG_VERSION = 1
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+_URL_RE = re.compile(r"https?://[^\s\"'<>]+")
+_BEARER_RE = re.compile(r"(?i)(Bearer\s+)\S+")
+_SECRET_KEY_HINTS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL")
+
+
+def _sanitize_url(url):
+    """Strip userinfo and query/fragment tokens from an HTTP(S) URL."""
+    try:
+        parts = urlsplit(str(url))
+    except ValueError:
+        return "[REDACTED_URL]"
+    if not parts.scheme or not parts.netloc:
+        return str(url)
+    host = parts.hostname or ""
+    if parts.port:
+        host = f"{host}:{parts.port}"
+    return urlunsplit((parts.scheme, host, parts.path, "", ""))
+
+
+def _sensitive_env_values():
+    values = []
+    for name, value in os.environ.items():
+        upper = str(name).upper()
+        if any(hint in upper for hint in _SECRET_KEY_HINTS):
+            text = str(value or "")
+            if len(text) >= 6:
+                values.append(text)
+    return values
+
+
+def redact_text(text, secrets=()):
+    """Redact active secrets, bearer tokens and URL query/userinfo tokens."""
+    out = str(text)
+    for secret in sorted(secrets, key=len, reverse=True):
+        if secret and len(secret) >= 4:
+            out = out.replace(secret, "[REDACTED]")
+    out = _BEARER_RE.sub(r"\1[REDACTED]", out)
+    out = _URL_RE.sub(
+        lambda match: _sanitize_url(match.group(0).rstrip(").,;]")),
+        out)
+    return out
+
+
+def redact_value(value, secrets=()):
+    """Recursively redact strings in a JSON-compatible value."""
+    if isinstance(value, str):
+        if value.startswith(("http://", "https://")) and not any(
+                ch.isspace() for ch in value):
+            return _sanitize_url(value)
+        return redact_text(value, secrets)
+    if isinstance(value, dict):
+        return {key: redact_value(item, secrets)
+                for key, item in value.items()}
+    if isinstance(value, list):
+        return [redact_value(item, secrets) for item in value]
+    if isinstance(value, tuple):
+        return [redact_value(item, secrets) for item in value]
+    return value
 
 
 def canonical_json(value):
@@ -51,7 +115,7 @@ def digest_json(value):
 class EventLog:
     """Thread-safe append-only event writer + content-addressed blob store."""
 
-    def __init__(self, session_dir):
+    def __init__(self, session_dir, secrets=None):
         self.session_dir = os.path.abspath(str(session_dir))
         self.path = os.path.join(self.session_dir, EVENT_LOG_FILENAME)
         self.blob_dir = os.path.join(self.session_dir, BLOB_DIRNAME)
@@ -59,10 +123,27 @@ class EventLog:
         self._seq = self._read_last_seq()
         self._request_counter = 0
         self.last_error = None
+        self._secrets = {str(item) for item in (secrets or ()) if item}
+        self._secrets.update(_sensitive_env_values())
         try:
             os.makedirs(self.session_dir, exist_ok=True)
+            if os.path.isfile(self.path):
+                os.chmod(self.path, 0o600)
         except OSError as exc:
             self.last_error = str(exc)
+        self._last_size = 0
+        try:
+            self._last_size = os.path.getsize(self.path)
+        except OSError:
+            pass
+
+    def add_secret(self, value):
+        text = str(value or "")
+        if len(text) >= 4:
+            self._secrets.add(text)
+
+    def redact(self, value):
+        return redact_value(value, self._secrets)
 
     def _read_last_seq(self):
         last = 0
@@ -88,7 +169,8 @@ class EventLog:
     # -- blobs -------------------------------------------------------------
 
     def put_blob(self, value):
-        """Store ``value`` as JSON, returning its SHA-256 content hash."""
+        """Store a redacted JSON value; return its SHA-256 hash or None."""
+        value = self.redact(value)
         digest = digest_json(value)
         path = os.path.join(self.blob_dir, digest + ".json")
         if os.path.isfile(path):
@@ -113,6 +195,7 @@ class EventLog:
                 raise
         except OSError as exc:
             self.last_error = str(exc)
+            return None
         return digest
 
     def record_message(self, message):
@@ -123,25 +206,69 @@ class EventLog:
 
     # -- events ------------------------------------------------------------
 
+    def _prepare_append_locked(self):
+        try:
+            os.makedirs(self.session_dir, exist_ok=True)
+            size = (os.path.getsize(self.path)
+                    if os.path.isfile(self.path) else 0)
+            if size != self._last_size:
+                self._seq = self._read_last_seq()
+                self._last_size = size
+            if size:
+                with open(self.path, "rb") as handle:
+                    handle.seek(-1, os.SEEK_END)
+                    last = handle.read(1)
+                if last != b"\n":
+                    with open(self.path, "a", encoding="utf-8") as handle:
+                        handle.write("\n")
+                    size += 1
+            self._last_size = size
+        except OSError:
+            pass
+
     def emit(self, event_type, **fields):
         with self._lock:
-            self._seq += 1
-            event = {
-                "v": EVENT_LOG_VERSION,
-                "seq": self._seq,
-                "ts": time.time(),
-                "type": str(event_type),
-            }
-            event.update(fields)
-            line = canonical_json(event)
+            fields = self.redact(fields)
+            lock_handle = None
             try:
                 os.makedirs(self.session_dir, exist_ok=True)
+                lock_handle = open(self.path + ".lock", "a+")
+                if fcntl is not None:
+                    fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+                self._prepare_append_locked()
+                self._seq += 1
+                event = dict(fields)
+                # Reserved metadata is written last and cannot be overridden.
+                event.update({
+                    "v": EVENT_LOG_VERSION,
+                    "seq": self._seq,
+                    "ts": time.time(),
+                    "type": str(event_type),
+                })
+                line = canonical_json(event)
                 with open(self.path, "a", encoding="utf-8") as handle:
                     handle.write(line + "\n")
                     handle.flush()
+                try:
+                    os.chmod(self.path, 0o600)
+                except OSError:
+                    pass
+                try:
+                    self._last_size = os.path.getsize(self.path)
+                except OSError:
+                    pass
+                return event
             except OSError as exc:
                 self.last_error = str(exc)
-            return event
+                return dict(fields)
+            finally:
+                if lock_handle is not None:
+                    try:
+                        if fcntl is not None:
+                            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                    lock_handle.close()
 
     # -- LLM exchange convenience -----------------------------------------
 
