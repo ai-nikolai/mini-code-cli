@@ -7,12 +7,83 @@ import time
 #: ``text``, ``json()`` and ``raise_for_status()`` -- so mini-code has no
 #: required third-party dependency. It started as the fallback for bare
 #: benchmark images; it is now the only path.
+import os
 import queue
 import socket
+import ssl
 import threading
 import urllib.error
 import urllib.request
 from contextlib import closing
+
+def _ssl_ca_candidates():
+    seen = set()
+    candidates = []
+    def add(path):
+        if not path:
+            return
+        path = os.path.expanduser(str(path))
+        if path not in seen:
+            seen.add(path)
+            candidates.append(path)
+    for env in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+        add(os.environ.get(env))
+    try:
+        import certifi
+        add(certifi.where())
+    except Exception:
+        pass
+    try:
+        paths = ssl.get_default_verify_paths()
+        add(paths.cafile)
+        add(paths.capath)
+    except Exception:
+        pass
+    for path in (
+        "/etc/ssl/cert.pem",
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/certs",
+        "/opt/homebrew/etc/openssl@3/cert.pem",
+        "/opt/homebrew/etc/ca-certificates/cert.pem",
+        "/opt/homebrew/etc/openssl@1.1/cert.pem",
+        "/usr/local/etc/openssl@3/cert.pem",
+        "/usr/local/etc/openssl@1.1/cert.pem",
+        "/usr/local/etc/ca-certificates/cert.pem",
+    ):
+        add(path)
+    return candidates
+
+
+_SSL_CONTEXT = None
+
+
+def _ssl_context():
+    """Shared verified TLS context with fallbacks for frozen/macOS builds.
+
+    PyInstaller bundles do not always inherit the interpreter's CA bundle
+    path, which leads to ``CERTIFICATE_VERIFY_FAILED: unable to get local
+    issuer certificate``. Load system/certifi/env CA bundles explicitly.
+    """
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is not None:
+        return _SSL_CONTEXT
+    context = ssl.create_default_context()
+    for candidate in _ssl_ca_candidates():
+        try:
+            if os.path.isfile(candidate):
+                context.load_verify_locations(cafile=candidate)
+            elif os.path.isdir(candidate):
+                context.load_verify_locations(capath=candidate)
+            else:
+                continue
+            if context.get_ca_certs():
+                break
+        except (OSError, ssl.SSLError):
+            continue
+    _SSL_CONTEXT = context
+    return context
+
 
 class RequestException(Exception):
     """Stand-in for ``requests.exceptions.RequestException``."""
@@ -51,7 +122,11 @@ def _request(method, url, headers=None, payload=None, timeout=None):
     request = urllib.request.Request(url, data=data,
                                      headers=prepared_headers, method=method)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as handle:
+        with urllib.request.urlopen(
+                request, timeout=timeout,
+                context=(_ssl_context()
+                         if request.full_url.lower().startswith("https://")
+                         else None)) as handle:
             response = _Response(handle.status, handle.read())
     except urllib.error.HTTPError as error:
         # An HTTP status is a *response*, not a transport failure: the caller
@@ -372,7 +447,10 @@ def _stream_chat_completion(url, headers, payload, timeout, on_delta,
         url, data=json.dumps(payload).encode("utf-8"),
         headers=prepared_headers_copy(headers), method="POST")
     try:
-        handle = urllib.request.urlopen(request, timeout=timeout)
+        handle = urllib.request.urlopen(
+            request, timeout=timeout,
+            context=(_ssl_context()
+                     if str(url).lower().startswith("https://") else None))
     except urllib.error.HTTPError as error:
         body = error.read() if hasattr(error, "read") else b""
         response = _Response(error.code, body)
