@@ -182,6 +182,50 @@ class SettingsStoreTest(unittest.TestCase):
         self.assertFalse(value.values["plan"])
         self.assertEqual(value.values["plan_strategy"], "open-plan")
 
+    def test_schema_help_metadata_and_settings_file_helpers(self):
+        schema = settings.schema()
+        groups = {group["name"]: group["settings"]
+                  for group in schema["groups"]}
+        self.assertIn("Model & connection", groups)
+        for rows in groups.values():
+            for row in rows:
+                self.assertTrue(row["label"])
+                self.assertTrue(row["help"])
+                if row["choices"]:
+                    self.assertEqual(set(row["choice_help"]),
+                                     set(row["choices"]))
+        value = settings.Settings()
+        value.values["model"] = "schema-model"
+        path = settings.save_settings_file(self.session, value)
+        self.assertTrue(path.endswith("settings.json"))
+        loaded = settings.load_settings_file(self.session)
+        self.assertEqual(loaded.values["model"], "schema-model")
+
+    def test_nested_host_session_directories_are_discoverable(self):
+        from mini_code_cli import persistence, protocol
+        host_session = os.path.join(
+            self.cache, "hosts", "remote-host", "host-session-1")
+        os.makedirs(host_session)
+        messages = [{"role": "system", "content": "sys"},
+                    {"role": "user", "content": "nested hello"},
+                    {"role": "assistant", "content": "hi"}]
+        persistence.save_history(
+            messages, self.cache, os.path.join("hosts", "remote-host",
+                                               "host-session-1"), 0)
+        persistence.save_summary(
+            [{"turn": 1, "what": "assistant", "history_file": 0,
+              "index": 2}], self.cache,
+            os.path.join("hosts", "remote-host", "host-session-1"))
+        sessions = protocol.list_sessions(self.cache)
+        found = [row for row in sessions if row["id"] == "host-session-1"]
+        self.assertTrue(found)
+        self.assertEqual(os.path.realpath(found[0]["path"]),
+                         os.path.realpath(host_session))
+        resolved = persistence.resolve_session_dir(
+            "host-session-1", self.cache)
+        self.assertEqual(os.path.realpath(resolved),
+                         os.path.realpath(host_session))
+
     def test_default_plan_does_not_imply_plan_mode(self):
         args = make_args(self.cache, self.cache)
         args.plan = False
