@@ -3903,15 +3903,12 @@ class AgentSession:
         context bar uses; any extra the server-side request adds (tool schemas)
         lands in the overhead row.
         """
-        breakdown = tokens_mod.context_breakdown(self.messages)
-        estimated = sum(breakdown.values())
         try:
             projected = self._projected_input_tokens()
         except Exception:
-            projected = estimated
-        total = max(estimated, projected, 0)
-        if total > estimated:
-            breakdown["request overhead"] += total - estimated
+            projected = None
+        breakdown, total = tokens_mod.reconciled_context_breakdown(
+            self.messages, projected or 0)
 
         window = self.compaction_budget.context_window
         limit = self.compaction_budget.token_limit

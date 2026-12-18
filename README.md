@@ -208,7 +208,7 @@ steps; it shows the last/current blocking activity rather than live-during the c
 | `/plan` | show the current goal + plan (plan mode only) |
 | `/todo` | show the dynamic todo list; `/todo clear` empties it |
 | `/image <path>` | stage a PNG/JPEG/WEBP/GIF for the next message; `/image clear` removes staged images |
-| `/context` | show how the context window is used: tokens and percentages by category (system prompt, user/assistant messages, tool calls/outputs, reasoning, overhead) |
+| `/context` | show how the context window is used: tokens and percentages by category (system prompt, skill.md files, user/assistant messages, tool calls, reasoning, overhead, and tool outputs split by tool) |
 | `/background [id]` | show foreground activity + background tasks, or one task's output tail |
 | `/settings [name|number] [value]` | show or change session settings; bare `/settings` opens the settings prompt |
 | `/expand [n]` | show the full detail of the nth most recent tool call (default: the last one) |

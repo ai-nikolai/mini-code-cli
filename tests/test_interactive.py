@@ -245,7 +245,7 @@ class SlashCommandTest(_SessionCase):
         out = self.output()
         self.assertIn("Context usage", out)
         self.assertIn("system prompt", out)
-        self.assertIn("tool outputs", out)
+        self.assertIn("tool output: read_file", out)
         self.assertIn("Used (estimate)", out)
         self.assertIn("% window", out)
         self.assertIn("% used", out)
