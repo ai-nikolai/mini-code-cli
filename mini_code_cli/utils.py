@@ -502,8 +502,9 @@ def _stream_chat_completion(url, headers, payload, timeout, on_delta,
                 break
             try:
                 chunk = json.loads(data)
-            except (ValueError, TypeError):
-                continue
+            except (ValueError, TypeError) as exc:
+                raise RequestException(
+                    f"malformed SSE JSON chunk: {oneline(data, 120)}") from exc
             if not isinstance(chunk, dict):
                 continue
             if chunk.get("usage"):
@@ -643,6 +644,13 @@ def call_openai_server(messages, max_tokens=2048, temperature=0.0, model="defaul
     # exponential backoff; a non-retryable failure is reported immediately.
     last_error = None
     last_response = None
+    stream_emitted = False
+
+    def tracked_stream_callback(kind, text):
+        nonlocal stream_emitted
+        stream_emitted = True
+        stream_callback(kind, text)
+
     for attempt in range(1, LLM_MAX_ATTEMPTS + 1):
         # Bound up front so that a failure *during* the request itself (a
         # timeout, a refused connection, DNS failure, ...) does not leave
@@ -656,8 +664,8 @@ def call_openai_server(messages, max_tokens=2048, temperature=0.0, model="defaul
                 stream_payload["stream"] = True
                 stream_payload["stream_options"] = {"include_usage": True}
                 response, parsed = _stream_chat_completion(
-                    url, headers, stream_payload, timeout, stream_callback,
-                    cancel_check=cancel_check)
+                    url, headers, stream_payload, timeout,
+                    tracked_stream_callback, cancel_check=cancel_check)
                 if response is None:
                     return parsed
                 if response.status_code in (400, 422):
@@ -665,7 +673,7 @@ def call_openai_server(messages, max_tokens=2048, temperature=0.0, model="defaul
                     # plain streamed request before giving up on streaming.
                     response, parsed = _stream_chat_completion(
                         url, headers, dict(payload, stream=True), timeout,
-                        stream_callback, cancel_check=cancel_check)
+                        tracked_stream_callback, cancel_check=cancel_check)
                     if response is None:
                         return parsed
                 if response.status_code != 429 and 400 <= response.status_code < 500:
@@ -689,6 +697,10 @@ def call_openai_server(messages, max_tokens=2048, temperature=0.0, model="defaul
             raise
         except requests.exceptions.RequestException as e:
             last_error, last_response = e, response
+            if stream_emitted:
+                # Partial output already reached the UI; retrying would
+                # duplicate deltas in the transcript.
+                break
             if attempt < LLM_MAX_ATTEMPTS and _retryable_request_failure(response):
                 delay = min(LLM_RETRY_BACKOFF_SECONDS * (2 ** (attempt - 1)),
                             LLM_MAX_RETRY_BACKOFF_SECONDS)

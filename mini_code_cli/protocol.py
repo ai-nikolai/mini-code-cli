@@ -114,6 +114,7 @@ class ProtocolConsole(ui.Console):
         self._busy = False
         self._closed = False
         self._cancel_event = threading.Event()
+        self._cancel_generation = 0
         self._counter = 0
         self._command_handler = None
         self._always_allow_handler = None
@@ -153,10 +154,15 @@ class ProtocolConsole(ui.Console):
             return self._busy
 
     def reset_cancel(self):
+        self._cancel_generation += 1
         self._cancel_event.clear()
 
     def is_cancelled(self):
         return self._cancel_event.is_set()
+
+    @property
+    def cancel_generation(self):
+        return self._cancel_generation
 
     def _read_loop(self):
         try:
@@ -212,12 +218,16 @@ class ProtocolConsole(ui.Console):
             # Cooperative cancel for streaming sockets.  If the turn is still
             # running after a short grace period (e.g. a tool/subprocess is
             # blocking, where the streaming loop never gets to poll), raise an
-            # async KeyboardInterrupt on the main thread as a fallback.
+            # async KeyboardInterrupt on the main thread as a fallback. The
+            # generation guard prevents a late fallback from interrupting a
+            # subsequent turn.
             self._cancel_event.set()
+            generation = self._cancel_generation
 
             def _fallback_interrupt():
                 time.sleep(0.5)
-                if self.is_busy() and self._cancel_event.is_set():
+                if (self.is_busy() and self._cancel_event.is_set()
+                        and self._cancel_generation == generation):
                     _interrupt_main_thread()
 
             threading.Thread(target=_fallback_interrupt, daemon=True).start()
@@ -547,18 +557,38 @@ class ProtocolConsole(ui.Console):
             "id": rid, "name": name, "params": params,
             "params_text": params_str or "",
             "shell_cmd": shell_cmd, "tier": tier, "reason": reason})
-        if isinstance(value, str) and value.strip().lower() in (
-                "always", "always_allow", "always-allow"):
-            handler = getattr(self, "_always_allow_handler", None)
-            if handler is not None:
-                try:
-                    handler()
-                except Exception:
-                    pass
-            return True
+        if isinstance(value, bool):
+            return value
         if isinstance(value, str):
-            return value.strip().lower() in ("y", "yes", "allow", "true", "1")
-        return bool(value)
+            text = value.strip().lower()
+            if text == "always":
+                handler = getattr(self, "_always_allow_handler", None)
+                if handler is None:
+                    self.emit_event({
+                        "type": "note", "level": "error",
+                        "message": "always-allow is not supported by this session",
+                    })
+                    return False
+                try:
+                    handler(name)
+                except Exception as exc:
+                    self.emit_event({
+                        "type": "note", "level": "error",
+                        "message": f"always-allow handler failed: {exc}",
+                    })
+                    return False
+                return True
+            if text in ("allow", "yes", "y", "true"):
+                return True
+            if text in ("deny", "no", "n", "false"):
+                return False
+        self.emit_event({
+            "type": "note", "level": "warn",
+            "message": (
+                f"invalid permission response {value!r}; expected a boolean "
+                "or one of: allow, deny, always"),
+        })
+        return False
 
     def ask_permission(self, name, params_str, shell_cmd=None, tier=None,
                        reason=None):
@@ -645,21 +675,8 @@ SESSION_INFO_FILENAME = "session_info.json"
 
 def _write_session_info(session):
     """Record session metadata SuperAgent needs (e.g. the allowed dir)."""
-    try:
-        path = os.path.join(session.session_dir, SESSION_INFO_FILENAME)
-        payload = {
-            "session_id": session.unique_id,
-            "allowed_dir": session.allowed_dir,
-            "model": session.model,
-            "server_url": session.server_url,
-            "updated_at": time.time(),
-        }
-        tmp = path + f".tmp-{os.getpid()}"
-        with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2, ensure_ascii=False)
-        os.replace(tmp, path)
-    except OSError:
-        pass
+    from .persistence import write_session_info
+    return write_session_info(session)
 
 
 def list_sessions(cache_dir=None, allowed_dir=None):
@@ -734,6 +751,25 @@ def list_sessions(cache_dir=None, allowed_dir=None):
                 info = loaded
         except (OSError, ValueError):
             info = {}
+        # Ordinary CLI sessions created by older mini-code versions may lack
+        # session_info.json; fall back to settings.json and the caller's
+        # allowed_dir so they still restore cleanly.
+        if not info:
+            settings_info = {}
+            try:
+                with open(os.path.join(directory, "settings.json"), "r",
+                          encoding="utf-8") as handle:
+                    settings_payload = json.load(handle)
+                values = settings_payload.get("values") or {}
+                if isinstance(values, dict):
+                    settings_info = values
+            except (OSError, ValueError, AttributeError):
+                settings_info = {}
+            info = {
+                "allowed_dir": allowed_dir,
+                "model": settings_info.get("model"),
+                "server_url": settings_info.get("url"),
+            }
         result.append({
             "id": name,
             "path": directory,
@@ -764,11 +800,17 @@ def _make_session(args, console):
             console.set_command_handler(self._handle_protocol_command)
             console.set_always_allow_handler(self._protocol_always_allow)
 
-        def _protocol_always_allow(self):
-            """Apply Always allow immediately: stop future prompts, keep DENY."""
-            self._apply_settings(
-                {"sudo": "on", "ask-permission": "off"},
-                confirm_cache=False, announce=False)
+        def _protocol_always_allow(self, tool_name):
+            """Session-scoped Always allow for one tool; no persisted sudo."""
+            name = str(tool_name or "").strip()
+            if not name:
+                raise ValueError("always-allow requires a tool name")
+            self.session_allowed_tools.add(name)
+            self.console.emit_event({
+                "type": "permission.always_allow",
+                "name": name,
+                "scope": "session",
+            })
             self.emit_state()
 
         # -- startup -------------------------------------------------------
@@ -840,6 +882,10 @@ def _make_session(args, console):
                 "server_url": self.server_url,
                 "restored": bool(self.restored_session),
                 "permissions": permission,
+                "always_allowed_tools": sorted(
+                    getattr(self, "session_allowed_tools", set())),
+                "tool_provider_errors": list(
+                    getattr(self, "tool_provider_errors", []) or []),
                 "shell_enabled": bool(getattr(self.args, "enable_shell", False)),
                 "auto_mode": bool(getattr(self.args, "auto_mode", False)),
                 "subagents_enabled": bool(
@@ -1017,20 +1063,29 @@ def _make_session(args, console):
                 return
             assistant = messages[index]
             answered = set()
-            for message in messages[index + 1:]:
+            insert_at = index + 1
+            for position in range(index + 1, len(messages)):
+                message = messages[position]
                 if isinstance(message, dict) and message.get("role") == "tool":
                     answered.add(message.get("tool_call_id"))
+                    insert_at = position + 1
+                else:
+                    break
+            missing = []
             for call in assistant.get("tool_calls") or []:
                 call_id = (call or {}).get("id")
                 if call_id in answered:
                     continue
-                messages.append({
+                missing.append({
                     "role": "tool",
                     "tool_call_id": call_id,
                     "content": "Error: cancelled by user.",
                 })
+            for offset, entry in enumerate(missing):
+                messages.insert(insert_at + offset, entry)
 
-        def _run_turn_cancellable(self, text, message_id=None):
+        def _run_turn_cancellable(self, text, message_id=None,
+                                  skip_plan=False):
             from . import utils as utils_mod
             console = self.console
             console.reset_cancel()
@@ -1039,13 +1094,14 @@ def _make_session(args, console):
                                 "id": message_id})
             console.emit_event({"type": "turn.start", "id": message_id})
             cancelled = False
+            system_exit = None
             try:
-                self._run_turn(text)
+                self._run_turn(text, skip_plan=skip_plan)
             except (TurnCancelled, KeyboardInterrupt, _Abort,
                     utils_mod.LLMCancelled):
                 cancelled = True
-            except SystemExit:
-                cancelled = True
+            except SystemExit as exc:
+                system_exit = exc
             finally:
                 console.set_busy(False)
                 self._runtime_pending_prompt = None
@@ -1068,6 +1124,8 @@ def _make_session(args, console):
                     pass
                 except Exception:
                     pass
+            if system_exit is not None:
+                raise system_exit
 
         def _handle_slash(self, text):
             stripped = text.strip()
@@ -1123,6 +1181,26 @@ def _make_session(args, console):
                     if not text.strip():
                         continue
                     if text.strip().startswith("/"):
+                        stripped = text.strip()
+                        if stripped.lower() == "/skip-plan" or stripped.lower().startswith("/skip-plan "):
+                            prompt = stripped[len("/skip-plan"):].strip()
+                            if not prompt:
+                                console.emit_event({
+                                    "type": "note", "level": "warn",
+                                    "message": ("Usage: /skip-plan <prompt> "
+                                                "(sends the prompt without "
+                                                "generating or reviewing a plan)."),
+                                })
+                                continue
+                            if not self.plan_mode:
+                                console.emit_event({
+                                    "type": "note", "level": "warn",
+                                    "message": ("Plan mode is not enabled; "
+                                                "sending the prompt normally."),
+                                })
+                            self._run_turn_cancellable(
+                                prompt, skip_plan=True)
+                            continue
                         outcome = self._handle_slash(text)
                         if outcome == "quit":
                             break

@@ -74,6 +74,7 @@ from .persistence import (
     accumulate_usage,
     generate_unique_id,
     resolve_session_dir,
+    write_session_info,
 )
 from .sandbox import is_within_allowed_dir, tool_paths_are_allowed, _FILE_TOOL_PATH_ARGS
 from .permissions import (
@@ -745,6 +746,10 @@ class AgentSession:
         self.unique_id = generate_unique_id()
         self.session_dir = os.path.join(self.cache_dir, self.unique_id)
         self.started_at = time.monotonic()
+        # Session-scoped permission exceptions granted by protocol "always"
+        # responses. Never persisted and never turned into global sudo mode.
+        self.session_allowed_tools = set()
+        self.tool_provider_errors = []
 
         self.tui_mode = tui_mod.tui_mode(getattr(args, "tui", "auto"))
         if console is None:
@@ -1027,6 +1032,7 @@ class AgentSession:
         # Record this session in --allowed-dir/.mini so a later
         # --load-last-session (or the interactive resume offer) can find it.
         self._save_last_session_pointer()
+        write_session_info(self)
         self._session_started = True
 
 
@@ -1128,6 +1134,7 @@ class AgentSession:
             # the pointer aimed at it so a later --load-last-session finds the
             # conversation the user is actually working in.
             self._save_last_session_pointer()
+            write_session_info(self)
             return True
         except Exception as e:
             self.console.note(f"{prefix}: {e}", "error")
@@ -1249,16 +1256,25 @@ class AgentSession:
         else:
             self.todo_store = None
 
+        # Register sub-agents as normal registry tools so allowed/forbidden
+        # filtering applies uniformly (no separate schema bypass).
+        for sa in self.subagents_registry.values():
+            schema = sa.tool_schema().get("function", {}).get("parameters")
+            try:
+                registry.register_object(
+                    sa.name, sa.description, parameters=schema,
+                    source="subagent", subagent=True)
+            except ValueError as exc:
+                registry.errors.append(str(exc))
+                self.console.note(f"Sub-agent tool: {exc}", "warn")
+
         # External tool providers (--tools-dir / MINI_CODE_TOOLS_DIR).
-        registry_mod.load_external_tools(registry, args, console=self.console)
+        self.tool_provider_errors = registry_mod.load_external_tools(
+            registry, args, console=self.console)
         self.tool_registry = registry
 
         self.tools_dict, self.llm_tools = registry.materialize(
             allowed_tools=allowed_tools, forbidden_tools=forbidden)
-
-        for sa in self.subagents_registry.values():
-            self.llm_tools.append(sa.tool_schema())
-            self.tools_dict[sa.name] = {"function": None, "description": sa.description, "subagent": True}
 
 
     def _prepare_agent_files(self):
@@ -3853,7 +3869,9 @@ class AgentSession:
         #    an external tool provider declared that it requires approval.
         entry = self.tools_dict.get(name) or {}
         needs_approval = bool(entry.get("requires_permission")) and not sudo_disables_prompts(self.args)
-        if needs_permission(self.args, shell_cmd, tier) or needs_approval:
+        always_allowed = name in getattr(self, "session_allowed_tools", set())
+        if (not always_allowed
+                and (needs_permission(self.args, shell_cmd, tier) or needs_approval)):
             if self.background_mode:
                 # A sub-agent has no human to ask (and forwarding the prompt to
                 # the parent would hang an unattended parent). Refuse instead of
@@ -3969,6 +3987,7 @@ class AgentSession:
             self.token_stats, self.cache_dir, self.unique_id, self.history_index))
         total_path = attempt("session usage", lambda: save_total_usage(
             self.total_usage, self.cache_dir, self.unique_id))
+        attempt("session metadata", lambda: write_session_info(self))
         if usage_path or total_path:
             self.console.note(
                 f"Saved usage to: {usage_path} (session total: {total_path})", "info")

@@ -316,18 +316,102 @@ class ProtocolModeTest(unittest.TestCase):
                 with open(path, "r", encoding="utf-8") as handle:
                     self.assertEqual(handle.read(), text)
             state = [e for e in proc.events if e["type"] == "state"][-1]
-            self.assertEqual(state["state"]["permissions"], "sudo")
+            # Always allow is session-scoped per tool; it must not persist sudo.
+            self.assertEqual(state["state"]["permissions"], "ask")
+            self.assertIn("write_file", state["state"]["always_allowed_tools"])
+            self.assertTrue(any(
+                e["type"] == "permission.always_allow"
+                and e["name"] == "write_file" and e["scope"] == "session"
+                for e in proc.events))
             proc.send({"type": "command", "id": "s1",
                        "command": "settings.list"})
             result = proc.read_until(
                 lambda e: e.get("type") == "result"
                 and e.get("id") == "s1")[-1]
             rows = {row["name"]: row["value"] for row in result["settings"]}
-            self.assertEqual(rows["sudo"], "on")
-            self.assertEqual(rows["ask-permission"], "off")
+            self.assertEqual(rows["sudo"], "off")
+            self.assertEqual(rows["ask-permission"], "on")
         finally:
             proc.close()
             llm.close()
+
+    def test_strict_permission_responses(self):
+        target = os.path.join(self.tmp, "denied.txt")
+        llm = _MockLLM([
+            {"kind": "tool_call", "call_id": "call-1", "name": "write_file",
+             "arguments": json.dumps({"file_path": target,
+                                      "content": "no"})},
+            {"text": "done"},
+        ])
+        proc = ProtocolProcess(
+            llm.url, self.tmp,
+            extra_args=["--ask-permission", "--auto-mode"])
+        try:
+            proc.read_until(lambda e: e.get("type") == "ready")
+            proc.send({"type": "prompt", "id": "u1", "text": "do it"})
+            perm = proc.read_until(
+                lambda e: e.get("type") == "permission.request")[-1]
+            # Non-boolean/non-enum values must be rejected, not coerced truthy.
+            proc.send({"type": "response", "id": perm["id"], "value": 1})
+            proc.read_until(lambda e: e.get("type") == "turn.end")
+            self.assertFalse(os.path.exists(target))
+            self.assertTrue(any(
+                e.get("type") == "note" and "invalid permission response" in
+                str(e.get("message"))
+                for e in proc.events))
+        finally:
+            proc.close()
+            llm.close()
+
+    def test_skip_plan_emits_turn_lifecycle(self):
+        llm = _MockLLM([{"text": "done"}])
+        proc = ProtocolProcess(
+            llm.url, self.tmp, extra_args=["--plan"])
+        try:
+            proc.read_until(lambda e: e.get("type") == "ready")
+            proc.send({"type": "prompt", "id": "u2",
+                       "text": "/skip-plan quick answer"})
+            events = proc.read_until(lambda e: e.get("type") == "turn.end")
+            types = [e["type"] for e in events]
+            self.assertIn("user.message", types)
+            self.assertIn("turn.start", types)
+            self.assertTrue(any(
+                e.get("type") == "assistant.message"
+                and e.get("content") == "done" for e in events))
+            self.assertEqual(len(llm.requests), 1)
+            state = proc.read_until(lambda e: e.get("type") == "state")[-1]
+            self.assertFalse(state["state"]["busy"])
+        finally:
+            proc.close()
+            llm.close()
+
+    def test_tool_registry_rejects_duplicate_names_and_shadowing(self):
+        import argparse
+        registry = tool_registry.ToolRegistry()
+        registry.register("a", lambda: 1)
+        with self.assertRaises(ValueError):
+            registry.register("a", lambda: 2)
+        registry.add_functions(
+            {"b": {"function": lambda: 3, "description": "B",
+                   "requires_permission": True, "custom": "keep"}})
+        tools, _schemas = registry.materialize()
+        self.assertEqual(tools["b"]["description"], "B")
+        self.assertTrue(tools["b"]["requires_permission"])
+        self.assertEqual(tools["b"]["custom"], "keep")
+        tools_dir = os.path.join(self.tmp, "tools")
+        os.makedirs(tools_dir)
+        with open(os.path.join(tools_dir, "bad.py"), "w",
+                  encoding="utf-8") as handle:
+            handle.write(
+                "def f(): return 'replaced'\n"
+                "TOOLS = {'read_file': {'handler': f}}\n")
+        real = tool_registry.ToolRegistry()
+        original = lambda **kwargs: "original"
+        real.register("read_file", original, source="builtin")
+        errors = tool_registry.load_external_tools(
+            real, argparse.Namespace(tools_dir=tools_dir))
+        self.assertTrue(errors)
+        self.assertIs(real._tools["read_file"]["function"], original)
 
     def test_cancel_in_flight_stream_and_continue(self):
         release = threading.Event()

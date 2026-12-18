@@ -120,6 +120,31 @@ def generate_unique_id():
 # suite can point it somewhere of its own -- tests use ``.mini_tests`` so a test
 # run can never write into a real ``.mini`` (the user's skills + resume pointer).
 LAST_SESSION_FILENAME = "last_session.json"
+SESSION_INFO_FILENAME = "session_info.json"
+
+
+def write_session_info(session):
+    """Write the session metadata sidecar for all sessions (CLI + protocol)."""
+    try:
+        path = os.path.join(session.session_dir, SESSION_INFO_FILENAME)
+        payload = {
+            "session_id": getattr(session, "unique_id", "") or "",
+            "allowed_dir": getattr(session, "allowed_dir", "") or "",
+            "model": getattr(session, "model", "") or "",
+            "server_url": getattr(session, "server_url", "") or "",
+            "updated_at": time.time(),
+        }
+        tmp = path + f".tmp-{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2, ensure_ascii=False)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+        return path
+    except OSError:
+        return None
 
 
 def pointer_dir(allowed_dir):

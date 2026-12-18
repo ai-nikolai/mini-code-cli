@@ -45,7 +45,7 @@ Every message is a JSON object with a `type` field.
 | Message | Fields | Meaning |
 | --- | --- | --- |
 | `prompt` | `id?`, `text` | Run a user turn. Text starting with `/` is handled as a slash command (`/help`, `/plan`, `/context`, `/history`, `/reset`, ...). |
-| `response` | `id`, `value` | Answer a pending `permission.request`, `choice.request` or `input.request`. Permission values are booleans; choice values are the 1-based index (or option text); input values are strings. |
+| `response` | `id`, `value` | Answer a pending `permission.request`, `choice.request` or `input.request`. Permission values are booleans or `allow` / `deny` / `always` (see below); choice values are the 1-based index (or option text); input values are strings. |
 | `cancel` | `id?` | Cancel the current turn / pending request without ending the session. |
 | `command` | `id`, `command`, extra fields | Control command (see below). |
 | `ping` | `id?` | Liveness check; answered with `pong`. |
@@ -127,9 +127,26 @@ TOOLS = {
 
 Tools registered without explicit `parameters` have their JSON schema derived
 from the handler signature, the same way built-in tools do. Tools flagged
-`requires_permission` go through the normal permission request flow.
-Provider load errors are isolated and reported as notes rather than crashing
-the session.
+`requires_permission` go through the normal permission request flow. Duplicate
+tool names are rejected (external providers cannot shadow built-ins),
+sub-agents participate in the same allow/forbid filtering, and `--tools-dir`
+is inherited by sub-agents. Provider load errors are isolated, reported as
+notes, and surfaced in state as `tool_provider_errors`.
+
+## Permission responses
+
+A `permission.request` must be answered with a strict value:
+
+- `true` / `"allow"` / `"yes"` — allow this call only;
+- `false` / `"deny"` / `"no"` — deny this call;
+- `"always"` — allow this tool for the rest of the session without further
+  prompts. This is **session-scoped and per-tool**: it does not persist any
+  setting, does not enable Sudo mode, and destructive DENY-tier commands are
+  still refused. The session emits `permission.always_allow` with
+  `{"name": tool, "scope": "session"}` and includes `always_allowed_tools` in
+  state.
+
+Other values are rejected with a warning note and treated as a denial.
 
 ## Cancellation semantics
 

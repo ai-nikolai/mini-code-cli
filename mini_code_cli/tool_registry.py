@@ -63,14 +63,21 @@ class ToolRegistry:
 
     def __init__(self):
         self._tools = {}
+        self.errors = []
 
     def register(self, name, handler, *, description=None, parameters=None,
-                 requires_permission=False, source="builtin", **extra):
+                 requires_permission=False, source="builtin",
+                 allow_override=False, **extra):
         name = str(name or "").strip()
         if not name:
             raise ValueError("tool name must be non-empty")
         if not callable(handler):
             raise ValueError(f"tool {name!r} handler must be callable")
+        if name in self._tools and not allow_override:
+            existing = self._tools[name].get("source", "unknown")
+            raise ValueError(
+                f"tool {name!r} is already registered by {existing}; "
+                "duplicate names are not allowed")
         if parameters is None:
             schema = tools_module.util_get_tools(functions={name: handler})[0]
             derived = schema["function"]
@@ -97,12 +104,14 @@ class ToolRegistry:
                 handler = value.get("function")
                 if handler is None:
                     continue
+                extra = {k: v for k, v in value.items()
+                         if k not in ("function", "description", "parameters")}
                 self.register(
                     name, handler,
                     description=value.get("description"),
+                    parameters=value.get("parameters"),
                     source=source,
-                    **{k: v for k, v in value.items()
-                       if k in ("requires_permission",)},
+                    **extra,
                 )
             elif callable(value):
                 self.register(name, value, source=source)
@@ -119,12 +128,15 @@ class ToolRegistry:
             if isinstance(item, dict):
                 name = item.get("name")
                 handler = item.get("handler") or item.get("function")
+                extra = {k: v for k, v in item.items()
+                         if k not in ("name", "handler", "function",
+                                      "description", "parameters")}
                 self.register(
                     name, handler,
                     description=item.get("description"),
                     parameters=item.get("parameters"),
-                    requires_permission=item.get("requires_permission", False),
                     source=label,
+                    **extra,
                 )
             elif isinstance(item, (tuple, list)) and len(item) == 2:
                 self.register(item[0], item[1], source=label)
@@ -169,6 +181,9 @@ class ToolRegistry:
                 "description": entry["description"],
                 "requires_permission": entry["requires_permission"],
                 "source": entry["source"],
+                **{k: v for k, v in entry.items()
+                   if k not in ("name", "function", "description",
+                                "parameters", "requires_permission", "source")},
             }
         return result
 
@@ -178,13 +193,22 @@ class ToolRegistry:
                 self.schemas(allowed_tools=allowed_tools,
                              forbidden_tools=forbidden_tools))
 
-    def register_object(self, name, description="", handler=None, **extra):
+    def register_object(self, name, description="", handler=None,
+                        allow_override=False, parameters=None, **extra):
         """Register a marker entry without an executable handler (sub-agents)."""
+        name = str(name or "").strip()
+        if not name:
+            raise ValueError("tool name must be non-empty")
+        if name in self._tools and not allow_override:
+            existing = self._tools[name].get("source", "unknown")
+            raise ValueError(
+                f"tool {name!r} is already registered by {existing}; "
+                "duplicate names are not allowed")
         self._tools[name] = {
             "name": name,
             "function": handler,
             "description": description,
-            "parameters": {"type": "object", "properties": {}, "required": []},
+            "parameters": parameters or {"type": "object", "properties": {}, "required": []},
             "requires_permission": bool(extra.pop("requires_permission", False)),
             "source": extra.pop("source", "builtin"),
             **extra,
@@ -225,14 +249,19 @@ class FileToolProvider(Provider):
         return []
 
     def _load_module(self, filename):
-        module_name = "mini_code_external_tool_" + str(
-            abs(hash(filename)))
+        import hashlib
+        digest = hashlib.sha1(filename.encode("utf-8")).hexdigest()[:12]
+        module_name = "mini_code_external_tool_" + digest
         spec = importlib.util.spec_from_file_location(module_name, filename)
         if spec is None or spec.loader is None:
             raise ImportError(f"cannot load {filename}")
         module = importlib.util.module_from_spec(spec)
         sys.modules[module_name] = module
-        spec.loader.exec_module(module)
+        try:
+            spec.loader.exec_module(module)
+        except Exception:
+            sys.modules.pop(module_name, None)
+            raise
         return module
 
     def register(self, registry):
@@ -281,12 +310,15 @@ def _register_mapping(registry, mapping, source, filename):
             handler = value.get("handler") or value.get("function")
             if not callable(handler):
                 raise ValueError(f"tool {name!r} has no callable handler")
+            extra = {k: v for k, v in value.items()
+                     if k not in ("handler", "function", "description",
+                                  "parameters")}
             registry.register(
                 name, handler,
                 description=value.get("description"),
                 parameters=value.get("parameters"),
-                requires_permission=value.get("requires_permission", False),
                 source=source,
+                **extra,
             )
         elif callable(value):
             registry.register(name, value, source=source)
@@ -319,10 +351,15 @@ def discover_tool_dirs(args=None):
 
 def load_external_tools(registry, args, console=None):
     """Discover and register external tools; report load errors as notes."""
+    errors = getattr(registry, "errors", None)
+    if not isinstance(errors, list):
+        errors = []
+        registry.errors = errors
     for path in discover_tool_dirs(args):
         provider = FileToolProvider(path)
         provider.register(registry)
-        if console is not None:
-            for error in provider.errors:
+        for error in provider.errors:
+            errors.append(error)
+            if console is not None:
                 console.note(f"Tool provider: {error}", "warn")
-    return registry
+    return errors
