@@ -204,7 +204,10 @@ def parse_args():
                         help="The kitchen-sink behaviour preset: --plan with plan-verify2 and strict verification, --enable-shell/--enable-subagents/--skills/--sudo/--background, --auto-mode, --runtime-strategy prompt-change, --dynamic-todo-tracking, and the default nudge/compaction/timeouts/verbose/scratchpad values. It leaves the model, URL and API key untouched.")
 
     # Output verbosity
-    parser.add_argument("--verbose", action="store_true", help="Print the full, detailed output. Without it (default), only user/assistant turns, token usage and tool calls are shown.")
+    parser.add_argument("--display-mode", choices=("normal", "verbose", "collapsed"),
+                        default=None,
+                        help="How much of the agent's working is shown. normal (default): turns plus compact tool summaries; verbose: full tool details, notes and token usage; collapsed: one live workings line overwritten as work proceeds, then only the text output.")
+    parser.add_argument("--verbose", action="store_true", help="Alias for --display-mode verbose: print full, detailed output.")
 
     # Fine-tuning / training-data export (reads the session's event log/history).
     parser.add_argument("--export-training", type=str, metavar="SESSION",
@@ -258,6 +261,16 @@ def parse_args():
     # silently do nothing.
     if getattr(args, "strict_verify", False):
         args.plan = True
+
+    display_raw = getattr(args, "display_mode", None)
+    args._display_mode_explicit = (display_raw is not None) or bool(
+        getattr(args, "verbose", False))
+    if getattr(args, "verbose", False) and display_raw in (None, "normal"):
+        display_raw = "verbose"
+    args.display_mode = display_raw or "normal"
+    if args.display_mode not in ("normal", "verbose", "collapsed"):
+        args.display_mode = "normal"
+    args.verbose = args.display_mode == "verbose"
 
     return args
 
@@ -872,7 +885,15 @@ class AgentSession:
         if console is None:
             console, _mode = build_console(args)
         self.console = console
-        self.console.verbose = getattr(args, "verbose", False)
+        display_mode = getattr(args, "display_mode", None)
+        if display_mode not in ("normal", "verbose", "collapsed"):
+            display_mode = ("verbose" if getattr(args, "verbose", False)
+                            else "normal")
+        self.display_mode = display_mode
+        args.display_mode = display_mode
+        args.verbose = display_mode == "verbose"
+        self.console.display_mode = display_mode
+        self.console.verbose = display_mode == "verbose"
 
         # LLM / server configuration.
         self.server_url = f"{args.url}"
@@ -2394,6 +2415,8 @@ class AgentSession:
             "sudo": sudo_disables_prompts(self.args),
             "ask_permission": bool(getattr(self.args, "ask_permission", False)),
             "verbose": bool(getattr(self.args, "verbose", False)),
+            "display_mode": getattr(self, "display_mode",
+                                    getattr(self.args, "display_mode", "normal")),
             "temperature": getattr(self.args, "temperature", None),
             "max_tokens": getattr(self.args, "max_tokens", None),
             "max_context_tokens": getattr(self.args, "max_context_tokens", None),
@@ -3501,7 +3524,13 @@ class AgentSession:
                 self.settings.api_key_env = ""
                 self.settings.persist_api_key = False
         self.settings.apply_to_args(self.args)
-        self.console.verbose = bool(getattr(self.args, "verbose", False))
+        self.display_mode = getattr(self.args, "display_mode", "normal")
+        if self.display_mode not in ("normal", "verbose", "collapsed"):
+            self.display_mode = "normal"
+        self.args.display_mode = self.display_mode
+        self.args.verbose = self.display_mode == "verbose"
+        self.console.display_mode = self.display_mode
+        self.console.verbose = self.args.verbose
         self.server_url = str(self.args.url).rstrip("/")
         self.api_key = self.args.api_key or ""
         if self.args.model:

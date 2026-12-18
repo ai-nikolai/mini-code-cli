@@ -900,6 +900,9 @@ def _make_session(args, console):
                 "compaction_strategy": getattr(
                     self, "compaction_strategy", None),
                 "verbose": bool(getattr(self.args, "verbose", False)),
+                "display_mode": getattr(
+                    self, "display_mode",
+                    getattr(self.args, "display_mode", "normal")),
                 "plan": plan_text,
                 "goal": goal_text,
                 "todos": todos,
