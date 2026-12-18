@@ -220,6 +220,13 @@ def parse_args():
                         help="Include failed/truncated/empty responses in the export.")
     parser.add_argument("--export-exclude-compacted", action="store_true",
                         help="Skip examples whose prompt context had been compacted.")
+    # Global model providers (providers.json).
+    parser.add_argument("--provider", default="",
+                        help="Use a named provider from providers.json for URL/model/API key.")
+    parser.add_argument("--providers-file", default=None,
+                        help="Path to providers.json (default: ~/.config/mini-code/providers.json).")
+    parser.add_argument("--list-providers", action="store_true",
+                        help="Print configured providers as JSON and exit.")
     parser.add_argument("--export-materialize-images", action="store_true",
                         help="Inline image attachments as data URIs in exported messages.")
 
@@ -4769,6 +4776,25 @@ class _Abort(Exception):
 
 def main():
     args = parse_args()
+    if getattr(args, "list_providers", False):
+        from . import providers
+        print(json.dumps(providers.state(args.providers_file), indent=2,
+                         ensure_ascii=False))
+        return 0
+    if getattr(args, "provider", None):
+        from . import providers
+        try:
+            selected = providers.resolve_provider(
+                args.provider, args.providers_file)
+        except providers.ProviderError as exc:
+            sys.stderr.write(f"mini-code: provider error: {exc}\n")
+            return 2
+        if selected.get("base_url") and args.url == DEFAULT_MODEL_URL:
+            args.url = selected["base_url"]
+        if selected.get("model") and not getattr(args, "model", None):
+            args.model = selected["model"]
+        if selected.get("api_key") and not getattr(args, "api_key", None):
+            args.api_key = selected["api_key"]
     if getattr(args, "export_training", None):
         if not args.export_out:
             sys.stderr.write(

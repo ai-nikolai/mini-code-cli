@@ -1025,6 +1025,68 @@ def _make_session(args, console):
                     self.console.emit_event(
                         {"type": "result", "id": cid, "ok": True})
                     return True
+                if command in ("providers.list", "providers.set",
+                               "providers.delete", "providers.default",
+                               "providers.use"):
+                    from . import providers as providers_mod
+                    path = getattr(self.args, "providers_file", None)
+                    if command == "providers.list":
+                        self.console.emit_event({
+                            "type": "result", "id": cid, "ok": True,
+                            **providers_mod.state(path),
+                        })
+                        return True
+                    if command == "providers.set":
+                        payload = message.get("provider")
+                        if not isinstance(payload, dict):
+                            payload = {key: message.get(key)
+                                       for key in ("id", "name", "base_url",
+                                                   "model", "api_key",
+                                                   "api_key_env",
+                                                   "set_default",
+                                                   "clear_api_key")
+                                       if key in message}
+                        result = providers_mod.upsert_provider(payload, path)
+                        self.console.emit_event({
+                            "type": "result", "id": cid, "ok": True,
+                            **result,
+                        })
+                        return True
+                    if command == "providers.delete":
+                        result = providers_mod.delete_provider(
+                            str(message.get("provider_id") or ""), path)
+                        self.console.emit_event({
+                            "type": "result", "id": cid, "ok": True,
+                            **result,
+                        })
+                        return True
+                    if command == "providers.default":
+                        result = providers_mod.set_default_provider(
+                            message.get("provider_id") or None, path)
+                        self.console.emit_event({
+                            "type": "result", "id": cid, "ok": True,
+                            **result,
+                        })
+                        return True
+                    # providers.use: apply provider URL/model/API key to session.
+                    selected = providers_mod.resolve_provider(
+                        message.get("provider_id") or message.get("provider"),
+                        path)
+                    changes = {}
+                    if selected.get("base_url"):
+                        changes["url"] = selected["base_url"]
+                    if selected.get("model"):
+                        changes["model"] = selected["model"]
+                    if selected.get("api_key"):
+                        changes["api-key"] = selected["api_key"]
+                    ok = self._apply_settings(
+                        changes, confirm_cache=False, announce=True) if changes else False
+                    self.emit_state()
+                    self.console.emit_event({
+                        "type": "result", "id": cid, "ok": bool(ok),
+                        "provider": providers_mod.public_provider(selected),
+                    })
+                    return True
                 self.console.emit_event(
                     {"type": "result", "id": cid, "ok": False,
                      "error": f"unknown command {command!r}"})
