@@ -336,6 +336,9 @@ class SubAgent:
         # child to write to self._report_path(parent), which is exactly
         # <this dir>/report.md, so the parent reads back what the child wrote.
         child.cache_dir = self._child_cache_dir(parent)
+        # External tool providers are inherited consistently so a sub-agent's
+        # allowlist can include --tools-dir tools when its definition permits.
+        child.tools_dir = getattr(parent.args, "tools_dir", None)
         # Plan mode for the child (and the parent's strategy/feature choices).
         child.plan = self.wants_plan_mode(parent)
         child.plan_strategy = getattr(parent.args, "plan_strategy", None)

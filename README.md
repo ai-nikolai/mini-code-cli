@@ -345,6 +345,7 @@ Everything beyond this README lives in [`docs/`](docs/):
 | --- | --- |
 | [**docs/README_DEV.md**](docs/README_DEV.md) | developer guide — local setup, repository layout, linting, the test suite, CI and the release / PyPI upload process |
 | [**docs/ARCHITECTURE.md**](docs/ARCHITECTURE.md) | design — module layout, on-disk conversation state (`history_{n}.json`, `summary_history.json`, usage files), the sub-agent framework and how to extend it |
+| [**docs/PROTOCOL.md**](docs/PROTOCOL.md) | headless NDJSON protocol mode (`--protocol`) and external tool providers (`--tools-dir`) |
 
 This README stays the user-facing entry point (install, CLI flags, tools, sub-agents,
 in-session commands, modes &amp; safety); the two documents above go deeper on the developer
