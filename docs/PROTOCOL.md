@@ -73,7 +73,7 @@ Each event has a `type`. Common events:
 | Event | Notes |
 | --- | --- |
 | `ready` | `protocol`, `version`, `session_id`, `restored`, `state`, `transcript`. |
-| `state` | Full snapshot: `session_id`, `session_dir`, `allowed_dir`, `model`, `server_url`, feature flags, `plan`, `goal`, `todos`, `background_tasks`, `usage`, `segment_usage`, `context` (`fraction`, `projected_tokens`, `estimated_tokens`, `window`, `limit`, `breakdown` mapping categories to token estimates, with tool outputs split per tool and skill.md file contents in their own category), `busy`. |
+| `state` | Full snapshot: `session_id`, `session_dir`, `allowed_dir`, `model`, `server_url`, `display_mode`, feature flags, `plan`, `goal`, `todos`, `background_tasks`, `usage`, `segment_usage`, `context` (`fraction`, `projected_tokens`, `estimated_tokens`, `window`, `limit`, `breakdown` mapping categories to token estimates, with tool outputs split per tool and skill.md file contents in their own category), `busy`. |
 | `user.message` | Echo of the accepted prompt. |
 | `turn.start` / `turn.end` | Lifecycle of one user turn; `turn.end.cancelled` is true after a cancel. |
 | `assistant.delta` / `reasoning.delta` | Streamed model output chunks (OpenAI streaming is used when the server supports it). |

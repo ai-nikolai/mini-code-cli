@@ -105,7 +105,8 @@ given a reference implementation.
 | `-l`, `--load-last-session` | off | continue the session recorded in the `.mini` pointer |
 | `--all` | off | `--plan --enable-subagents --enable-shell --skills --auto-mode --sudo --background` |
 | `--all-last` | off | `--all` + `--load-last-session` |
-| `--verbose` | off | print full detail (default: user/assistant turns, token usage, tool calls only) |
+| `--display-mode MODE` | `normal` | `normal` (turns + compact tool summaries), `verbose` (full tool detail, notes and usage), or `collapsed` (one live workings line overwritten as work proceeds, then only the text output) |
+| `--verbose` | off | alias for `--display-mode verbose` |
 | `-h`, `--help` | — | show the built-in help |
 
 ## Available tools
@@ -302,8 +303,8 @@ Cache-impacting edits from the plain `settings>` prompt are staged until you typ
 In the fixed TUI the centered, unboxed ASCII mark and tagline (the same mark used by
 `--tui off`) sit above the session view and stay visible in the settings views. The
 settings table is a navigable overlay grouped into Model & connection, Generation,
-Planning, Compaction, Tools & permissions, Runtime limits, Display, Agent behaviour
-and Immutable/session sections (so e.g. `verbose` lives under Display). It starts at
+Planning, Compaction, Tools & permissions, Runtime limits, Agent behaviour, Display
+and Immutable/session sections (so Display, including `display-mode`, comes last). It starts at
 the first setting and scrolls with the selection. Up/down or numbers select;
 left/right toggle an on/off setting or rotate through a fixed-choice setting
 (such as `plan-strategy`) in place. Values equal to their built-in default are marked

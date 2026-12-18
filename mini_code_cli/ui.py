@@ -157,7 +157,7 @@ class Console:
         Force a terminal width. ``None`` auto-detects (falling back to 80).
     """
 
-    def __init__(self, stream=None, color=None, unicode=None, width=None, verbose=True, parent_console=None):
+    def __init__(self, stream=None, color=None, unicode=None, width=None, verbose=True, parent_console=None, display_mode=None):
         self.stream = stream if stream is not None else sys.stdout
         # ``parent_console`` lets a swallowed console (a sub-agent's own, whose
         # output is redirected away from the screen) route its *interactive
@@ -176,8 +176,15 @@ class Console:
         self._width = width
         # verbose controls whether informational ("info") notes are printed.
         # When False, only user/assistant/tool turns and warn/error notes are
-        # shown. Defaults to True so existing callers keep the full output.
-        self.verbose = verbose
+        # shown. display_mode is the higher-level presentation mode:
+        # normal / verbose / collapsed. Passing display_mode takes precedence
+        # over the legacy verbose flag.
+        if display_mode in ("normal", "verbose", "collapsed"):
+            self.display_mode = display_mode
+            self.verbose = display_mode == "verbose"
+        else:
+            self.verbose = bool(verbose)
+            self.display_mode = "verbose" if self.verbose else "normal"
         # "… thinking" spinner state (see start_thinking / stop_thinking).
         self._thinking_thread = None
         self._thinking_stop = None
@@ -503,7 +510,10 @@ class Console:
         mode; warn / error / ok notes are always shown so the user never misses
         something important in the quiet, default view.
         """
-        if level == "info" and not self.verbose:
+        if self.display_mode == "collapsed":
+            if level in ("info", "ok"):
+                return
+        elif level == "info" and not self.verbose:
             return
         colors = {"info": "cyan", "ok": "green", "warn": "yellow", "error": "red"}
         icon = self.glyph(level)
@@ -516,8 +526,11 @@ class Console:
         """Render a thin horizontal delimiter line.
 
         Used to separate consecutive conversation turns so each agent reply is
-        visually boxed off from the next one.
+        visually boxed off from the next one. Collapsed mode keeps only text
+        output, so separators are omitted there.
         """
+        if self.display_mode == "collapsed":
+            return
         self.emit(self.style("-" * self.width, fg="gray", dim=True))
 
     def short_divider(self, char="-", width=8, fg="gray"):
@@ -528,6 +541,8 @@ class Console:
         Defaults to a plain ASCII dash so it renders consistently regardless of
         the console's unicode setting.
         """
+        if self.display_mode == "collapsed":
+            return
         self.emit(self.style(char * width, fg=fg, dim=True))
 
     def clear_screen(self):
@@ -667,6 +682,16 @@ class Console:
         clearing it away completely.
         """
         self._tool_history.append((name, params, result))
+        if self.display_mode == "collapsed":
+            # Keep all working activity on one transient line that the next
+            # working update overwrites in place; when the assistant text is
+            # emitted the transient line is replaced by the text output.
+            summary = self._oneline(str(params), 70) if params else ""
+            text = f"{self.glyph('gear')} {name}".strip()
+            if summary:
+                text += f": {summary}"
+            self.emit_transient(self.style(text, fg="magenta", dim=True))
+            return
         if not transient:
             self.tool_group(name, params, result)
             return
@@ -723,6 +748,8 @@ class Console:
         the next transient emit, so per-call usage does not accumulate.
         ``llm_calls`` is passed through to :meth:`usage_inline`.
         """
+        if self.display_mode == "collapsed":
+            return
         if transient is None:
             transient = not self.verbose
         line = self.usage_inline(usage, llm_calls=llm_calls)

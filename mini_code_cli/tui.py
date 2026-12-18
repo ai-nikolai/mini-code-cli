@@ -238,6 +238,8 @@ class TuiConsole(Console):
     def note(self, msg, level="info"):
         if not self._active:
             return super().note(msg, level)
+        if self.display_mode == "collapsed" and level in ("info", "ok"):
+            return
         if not self._turns and not self._overlay_lines:
             self._startup_notices.append((level, str(msg)))
             self.render()
@@ -518,7 +520,7 @@ class TuiConsole(Console):
                 role_color = "magenta"
             lines.append(self.style(f"{self.glyph('role')} {role}",
                                     fg=role_color, bold=True))
-            if role == "Assistant":
+            if role == "Assistant" and self.display_mode != "collapsed":
                 tool_names = [entry.get("name", "?")
                               for entry in record.get("tools", [])]
                 background = [label for label in record.get("background", [])
@@ -537,11 +539,17 @@ class TuiConsole(Console):
             lines.append(self.style(
                 "No conversation yet. Type a message; /help lists commands.",
                 dim=True))
-        if self._tool_line:
-            lines.append(self.style(f"{self.glyph('gear')} {self._tool_line}",
-                                    fg="magenta", dim=True))
-        if self._status_line:
-            lines.append(self.style(self._status_line, fg="cyan", dim=True))
+        if self.display_mode == "collapsed":
+            working = self._tool_line or self._status_line
+            if working:
+                lines.append(self.style(f"{self.glyph('gear')} {working}",
+                                        fg="cyan", dim=True))
+        else:
+            if self._tool_line:
+                lines.append(self.style(f"{self.glyph('gear')} {self._tool_line}",
+                                        fg="magenta", dim=True))
+            if self._status_line:
+                lines.append(self.style(self._status_line, fg="cyan", dim=True))
         notices = [self._notice_style(level, msg)
                    for level, msg in self._notices[-3:]]
         if self._notice_line:

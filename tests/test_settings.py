@@ -709,14 +709,14 @@ class NewSessionWizardTest(unittest.TestCase):
         second_console = silent_console()
         second = AgentSession(second_args, console=second_console,
                               defer_model=True)
-        self.assertFalse(second_console.verbose)
+        self.assertEqual(second_console.display_mode, "normal")
 
         second.start_new_session()
         self.assertEqual(second.model, "previous-model")
         self.assertEqual(second.settings.values["temperature"], 1.0)
         self.assertNotEqual(second.args.max_tokens, 1000)
-        self.assertFalse(second.settings.values["verbose"])
-        self.assertFalse(second_console.verbose)
+        self.assertEqual(second.settings.values["display_mode"], "normal")
+        self.assertEqual(second_console.display_mode, "normal")
         self.assertEqual(second.api_key, "previous-key")
 
     def test_restore_adopts_the_restored_session_settings(self):
@@ -875,7 +875,9 @@ class SettingsCommandTest(unittest.TestCase):
         self.assertEqual(rows["strict-verify"]["group"], "Planning")
         self.assertEqual(rows["runtime-strategy"]["group"], "Agent behaviour")
         self.assertEqual(rows["dynamic-todo-tracking"]["group"], "Agent behaviour")
-        self.assertEqual(rows["verbose"]["group"], "Display")
+        self.assertEqual(rows["display-mode"]["group"], "Display")
+        self.assertEqual(rows["display-mode"]["spec"].choices,
+                         ("normal", "verbose", "collapsed"))
         self.assertEqual(rows["auto-mode"]["group"], "Agent behaviour")
         self.assertEqual(rows["enable-shell"]["group"], "Tools & permissions")
         self.assertIn("normal",
@@ -890,7 +892,31 @@ class SettingsCommandTest(unittest.TestCase):
                       "Tools & permissions:", "Runtime limits:", "Display:",
                       "Agent behaviour:", "Immutable / session:"):
             self.assertIn(group, table)
-        self.assertLess(table.index("Display:"), table.index("Agent behaviour:"))
+        self.assertGreater(table.index("Display:"), table.index("Agent behaviour:"))
+        self.assertLess(table.index("Display:"), table.index("Immutable / session:"))
+
+    def test_display_mode_choices_legacy_alias_and_old_settings_migration(self):
+        self.session._handle_settings_command("display-mode collapsed")
+        self.assertEqual(self.session.display_mode, "collapsed")
+        self.assertEqual(self.session.console.display_mode, "collapsed")
+        self.assertFalse(self.session.console.verbose)
+        self.session._handle_settings_command("verbose on")
+        self.assertEqual(self.session.display_mode, "verbose")
+        self.assertTrue(self.session.console.verbose)
+        self.session._handle_settings_command("verbose off")
+        self.assertEqual(self.session.display_mode, "normal")
+        # Older settings.json files with a boolean verbose migrate cleanly.
+        import json
+        directory = tempfile.mkdtemp()
+        try:
+            os.makedirs(directory, exist_ok=True)
+            with open(os.path.join(directory, "settings.json"), "w",
+                      encoding="utf-8") as handle:
+                json.dump({"version": 2, "values": {"verbose": True}}, handle)
+            loaded = settings.Settings.load(directory)
+            self.assertEqual(loaded.values["display_mode"], "verbose")
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
 
     def test_default_values_are_marked_in_the_table(self):
         rows = {row["name"]: row for row in self.session.settings.rows()}

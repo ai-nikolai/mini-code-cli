@@ -88,9 +88,9 @@ SETTINGS_GROUPS = (
      ("enable_shell", "enable_subagents", "enable_skills", "sudo",
       "ask_permission", "background")),
     ("Runtime limits", ("tool_timeout", "llm_timeout")),
-    ("Display", ("verbose",)),
     ("Agent behaviour", ("runtime_strategy", "dynamic_todo_tracking",
                          "auto_mode", "scratchpad")),
+    ("Display", ("display_mode",)),
 )
 
 GROUP_BY_ATTR = {
@@ -199,10 +199,6 @@ def _specs():
             label="LLM timeout (seconds)",
             help="HTTP timeout for model server requests (reasoning models can be slow)."),
         SettingSpec(
-            "verbose", "verbose", "bool", False,
-            label="Verbose output",
-            help="Show full tool parameters/results and informational notes."),
-        SettingSpec(
             "runtime-strategy", "runtime_strategy", "choice",
             recovery.DEFAULT_RUNTIME_STRATEGY,
             choices=recovery.RUNTIME_STRATEGIES,
@@ -226,13 +222,24 @@ def _specs():
             "scratchpad", "scratchpad", "bool", False, cache="prompt",
             label="Scratchpad",
             help="Give the agent .mini/SCRATCHPAD.md and permission to create scratch files."),
+        SettingSpec(
+            "display-mode", "display_mode", "choice", "normal",
+            choices=("normal", "verbose", "collapsed"),
+            label="Display mode",
+            help="How much of the agent's working is shown.",
+            choice_help={
+                "normal": "Show user/assistant turns plus compact tool summaries, warnings and errors.",
+                "verbose": "Show full tool parameters/results, informational notes and token usage.",
+                "collapsed": "Show one live workings line that overwrites itself as work proceeds, then only the text output.",
+            }),
     )
 
 SPECS = _specs()
 BY_NAME = {spec.name: spec for spec in SPECS}
 ALIASES = {spec.attr: spec.name for spec in SPECS}
 ALIASES.update({"skills": "enable-skills", "subagents": "enable-subagents",
-                "ask_permission": "ask-permission"})
+                "ask_permission": "ask-permission",
+                "verbose": "display-mode"})
 
 
 def schema():
@@ -317,7 +324,7 @@ SUPER_PRESET = {
     "background": True,
     "tool_timeout": DEFAULT_TOOL_TIMEOUT,
     "llm_timeout": DEFAULT_HTTP_TIMEOUT,
-    "verbose": False,
+    "display_mode": "normal",
     "runtime_strategy": recovery.PROMPT_CHANGE,
     "dynamic_todo_tracking": True,
     "auto_mode": True,
@@ -349,7 +356,15 @@ def parse_value(spec: SettingSpec, raw):
             raise ValueError("must be >= 0")
         return value
     if spec.kind == "choice":
-        text = str(raw).strip()
+        text = str(raw).strip().lower()
+        if spec.name == "display-mode":
+            legacy = {
+                "on": "verbose", "true": "verbose", "yes": "verbose",
+                "y": "verbose", "1": "verbose",
+                "off": "normal", "false": "normal", "no": "normal",
+                "n": "normal", "0": "normal",
+            }
+            text = legacy.get(text, text)
         if text not in spec.choices:
             raise ValueError("choose one of: " + ", ".join(spec.choices))
         return text
@@ -536,6 +551,13 @@ class Settings:
             if spec.attr == "api_key":
                 continue
             value = getattr(args, spec.attr, spec.default)
+            if spec.attr == "display_mode":
+                raw_mode = getattr(args, "display_mode", None)
+                if raw_mode in spec.choices:
+                    value = raw_mode
+                else:
+                    value = ("verbose" if getattr(args, "verbose", False)
+                             else spec.default)
             # ``None`` is the runtime "plan mode off" marker; the setting
             # itself keeps the concrete strategy that plan mode would use.
             if spec.attr == "plan_strategy" and value is None:
@@ -574,6 +596,13 @@ class Settings:
                     result.values[spec.attr] = parse_value(spec, values[spec.attr])
                 except (TypeError, ValueError):
                     pass
+        # Older settings.json files stored a boolean "verbose"; migrate it.
+        if "display_mode" not in values and "verbose" in values:
+            try:
+                result.values["display_mode"] = (
+                    "verbose" if _bool_value(values["verbose"]) else "normal")
+            except (TypeError, ValueError):
+                pass
 
         api_keys = payload.get("api_keys")
         if isinstance(api_keys, dict):
@@ -652,6 +681,9 @@ class Settings:
             "runtime_strategy": getattr(
                 args, "runtime_strategy", recovery.DEFAULT_RUNTIME_STRATEGY)
             != recovery.DEFAULT_RUNTIME_STRATEGY,
+            "display_mode": bool(getattr(args, "_display_mode_explicit", False))
+            or getattr(args, "display_mode", None) not in (None, "normal")
+            or bool(getattr(args, "verbose", False)),
         }
         for spec in SPECS:
             if spec.attr == "api_key":
@@ -665,7 +697,13 @@ class Settings:
                 else:
                     result.values[spec.attr] = spec.default
             elif explicit.get(spec.attr):
-                result.values[spec.attr] = getattr(args, spec.attr)
+                if spec.attr == "display_mode":
+                    mode = getattr(args, "display_mode", None)
+                    if mode not in spec.choices:
+                        mode = "verbose" if getattr(args, "verbose", False) else "normal"
+                    result.values[spec.attr] = mode
+                else:
+                    result.values[spec.attr] = getattr(args, spec.attr)
             elif keep_saved_values and spec.attr in saved.values:
                 value = saved.values[spec.attr]
                 if spec.attr == "plan_strategy" and value is None:
@@ -715,6 +753,11 @@ class Settings:
                 setattr(args, "plan_strategy", None)
                 continue
             setattr(args, spec.attr, self.values.get(spec.attr, spec.default))
+        mode = self.values.get("display_mode", "normal")
+        if mode not in ("normal", "verbose", "collapsed"):
+            mode = "normal"
+        args.display_mode = mode
+        args.verbose = mode == "verbose"
         args.api_key = self.api_key or None
         return args
 

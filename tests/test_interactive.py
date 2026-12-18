@@ -1125,6 +1125,40 @@ class CompactionEdgeCaseTest(unittest.TestCase):
 
 
 
+class ConsoleDisplayModeTest(unittest.TestCase):
+    def test_collapsed_mode_shows_workings_on_one_overwritten_line(self):
+        stream = io.StringIO()
+        console = ui.Console(stream=stream, color=True, unicode=True, width=40,
+                             verbose=False, display_mode="collapsed")
+        console.tool_call_display("read_file", {"file_path": "a.py"}, "ok",
+                                  transient=True)
+        first = stream.getvalue()
+        self.assertIn("read_file", first)
+        self.assertEqual(len(first.splitlines()), 1)
+        console.tool_call_display("grep", {"pattern": "needle"}, "ok",
+                                  transient=True)
+        second = stream.getvalue()
+        self.assertIn("\x1b[1A", second)
+        self.assertIn("\x1b[1M", second)
+        self.assertIn("grep", second)
+        self.assertNotIn("\n    tool", second)
+        before_usage = stream.getvalue()
+        console.usage_line({"prompt_tokens": 10, "completion_tokens": 2,
+                            "total_tokens": 12})
+        self.assertEqual(stream.getvalue(), before_usage)
+        console.turn("Assistant", "final answer")
+        self.assertIn("final answer", stream.getvalue())
+
+    def test_normal_mode_keeps_persistent_tool_summary(self):
+        stream = io.StringIO()
+        console = ui.Console(stream=stream, color=False, unicode=False,
+                             verbose=False)
+        console.tool_call_display("read_file", {"file_path": "a.py"}, "ok",
+                                  transient=True)
+        self.assertIn("tool", stream.getvalue())
+        self.assertIn("read_file", stream.getvalue())
+
+
 # ---------------------------------------------------------------------------
 # the good-bye box, the version invariant and the -m entry point
 # ---------------------------------------------------------------------------

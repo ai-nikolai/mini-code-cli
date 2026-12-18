@@ -14,7 +14,7 @@ The `settings.json` layout is `{"version": 2, "values": {...},
 API keys are scoped per endpoint + model and never returned by the protocol
 (only a masked display value is shown). Model-specific overrides live in
 the **Model & connection** group; frontends may collapse that group when
-providers are managed globally.
+providers are managed globally. Display settings are the final group.
 
 ## Model & connection
 
@@ -66,12 +66,6 @@ providers are managed globally.
 | `tool-timeout` | Tool timeout (seconds) | Wall-clock limit for a single tool call. |  |
 | `llm-timeout` | LLM timeout (seconds) | HTTP timeout for model server requests (reasoning models can be slow). |  |
 
-## Display
-
-| Setting | Label | Help | Choices |
-| --- | --- | --- | --- |
-| `verbose` | Verbose output | Show full tool parameters/results and informational notes. |  |
-
 ## Agent behaviour
 
 | Setting | Label | Help | Choices |
@@ -80,6 +74,12 @@ providers are managed globally.
 | `dynamic-todo-tracking` | Todo tracking | Expose todo_write / todo_update / todo_list backed by a session-local todo list. |  |
 | `auto-mode` | Auto mode | Keep calling the model through tool steps until no tool calls remain. |  |
 | `scratchpad` | Scratchpad | Give the agent .mini/SCRATCHPAD.md and permission to create scratch files. |  |
+
+## Display
+
+| Setting | Label | Help | Choices |
+| --- | --- | --- | --- |
+| `display-mode` | Display mode | How much of the agent's working is shown. | `normal` — Show user/assistant turns plus compact tool summaries, warnings and errors.; `verbose` — Show full tool parameters/results, informational notes and token usage.; `collapsed` — Show one live workings line that overwrites itself as work proceeds, then only the text output. |
 
 ## Immutable settings
 
@@ -98,4 +98,4 @@ These are fixed at process/session startup and cannot be changed with
 ## Presets
 
 - `--all` enables: `auto_mode`, `background`, `enable_shell`, `enable_skills`, `enable_subagents`, `plan`, `sudo`
-- `--super` enables the workflow preset: `allow_nudge`, `ask_permission`, `auto_mode`, `background`, `compaction_strategy`, `dynamic_todo_tracking`, `enable_shell`, `enable_skills`, `enable_subagents`, `llm_timeout`, `nudge_limit`, `plan`, `plan_strategy`, `runtime_strategy`, `scratchpad`, `strict_verify`, `sudo`, `tool_timeout`, `verbose`
+- `--super` enables the workflow preset: `allow_nudge`, `ask_permission`, `auto_mode`, `background`, `compaction_strategy`, `display_mode`, `dynamic_todo_tracking`, `enable_shell`, `enable_skills`, `enable_subagents`, `llm_timeout`, `nudge_limit`, `plan`, `plan_strategy`, `runtime_strategy`, `scratchpad`, `strict_verify`, `sudo`, `tool_timeout`
