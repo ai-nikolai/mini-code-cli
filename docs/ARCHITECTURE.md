@@ -45,6 +45,8 @@ suite.
 | `tokens.py` | Token accounting: `estimate_messages_tokens`, `project_input_tokens` (the projection that drives compaction) and `accumulate_usage`. Stdlib only, no I/O, so the budget maths is unit-testable. |
 | `skills.py` | The optional skills feature (`--skills`): the `.mini` directory of `skill.md` files, the `SKILLS.md` summary, and the `list_skills` / `read_skill` / `create_skill` / `run_skill` tools. Script execution stays inside the skill directory and is never run through a shell. |
 | `utils.py` | `call_openai_server` (the one place we make HTTP calls, via stdlib `urllib`) and `determine_vllm_model`. |
+| `protocol.py` | Headless NDJSON protocol mode (`--protocol`): `ProtocolConsole` (renders the agent loop as events, reads commands from stdin), request/response permissions and choices, cancellation, `--list-sessions` and session metadata (`session_info.json`). See [PROTOCOL.md](PROTOCOL.md). |
+| `tool_registry.py` | Extensible tool registry and external `--tools-dir` providers (`ToolRegistry`, `FileToolProvider`, `Provider`). |
 | `subagents/` | The pluggable sub-agent framework (see §2). |
 
 ### Conversation state on disk

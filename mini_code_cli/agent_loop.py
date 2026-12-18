@@ -76,6 +76,7 @@ from .persistence import (
     accumulate_usage,
     generate_unique_id,
     resolve_session_dir,
+    write_session_info,
 )
 from .sandbox import is_within_allowed_dir, tool_paths_are_allowed, _FILE_TOOL_PATH_ARGS
 from .permissions import (
@@ -190,6 +191,12 @@ def parse_args():
     parser.add_argument("--tui", nargs="?", const="on", default="auto",
                         choices=("auto", "on", "off"),
                         help="Fixed-screen TUI: auto (default; only on a known TTY), on, or off. Includes history, scrolling, colours and Shift+Enter multiline input.")
+    parser.add_argument("--protocol", action="store_true",
+                        help="Run the headless NDJSON protocol on stdin/stdout (used by SuperAgent and other frontends).")
+    parser.add_argument("--list-sessions", action="store_true",
+                        help="Print a JSON list of stored sessions for --cache-dir and exit.")
+    parser.add_argument("--tools-dir", action="append", default=None,
+                        help="Load extra tool definitions from a Python file or directory of .py files. Repeatable; MINI_CODE_TOOLS_DIR is also honoured.")
 
     parser.add_argument("--all", action="store_true", help="Enable: --plan, --enable-subagents, --enable-shell, --skills, --auto-mode, --sudo, --background")
     parser.add_argument("--all-last", action="store_true", help="Enable: --plan, --enable-subagents, --enable-shell, --skills, --auto-mode, --sudo, --background, --load-last-session")
@@ -849,6 +856,10 @@ class AgentSession:
         self.unique_id = generate_unique_id()
         self.session_dir = os.path.join(self.cache_dir, self.unique_id)
         self.started_at = time.monotonic()
+        # Session-scoped permission exceptions granted by protocol "always"
+        # responses. Never persisted and never turned into global sudo mode.
+        self.session_allowed_tools = set()
+        self.tool_provider_errors = []
 
         self.tui_mode = tui_mod.tui_mode(getattr(args, "tui", "auto"))
         if console is None:
@@ -1142,6 +1153,7 @@ class AgentSession:
         self.event_log = event_log_mod.EventLog(
             self.session_dir, secrets=[self.api_key])
         self._emit_session_start(restored=False)
+        write_session_info(self)
         self._session_started = True
 
 
@@ -1246,6 +1258,7 @@ class AgentSession:
             # the pointer aimed at it so a later --load-last-session finds the
             # conversation the user is actually working in.
             self._save_last_session_pointer()
+            write_session_info(self)
             return True
         except Exception as e:
             self.console.note(f"{prefix}: {e}", "error")
@@ -1321,30 +1334,27 @@ class AgentSession:
             never accept an arbitrary path from the model and are usable even
             without --enable-shell.
         """
+        from . import tool_registry as registry_mod
         forbidden = None if args.enable_shell else tools.shell_tools
         # A sub-agent narrows the nested session by setting ``allowed_tools``
         # on its child args. It must be applied to BOTH the schemas offered to
         # the model and the dispatch table: filtering only the system-prompt
         # text (as this used to) left every base tool callable.
         allowed_tools = getattr(args, "allowed_tools", None)
-        self.tools_dict = tools.util_get_tools_dict(
-            allowed_tools=allowed_tools, forbidden_tools=forbidden)
-        self.llm_tools = tools.util_get_tools(
-            allowed_tools=allowed_tools, forbidden_tools=forbidden)
+        registry = registry_mod.ToolRegistry()
+        registry.add_functions(tools.util_get_tools_dict(), source="builtin")
 
         self.enable_subagents = bool(getattr(args, "enable_subagents", False))
         self.subagents_registry = subagents.get_registry() if self.enable_subagents else {}
-        for sa in self.subagents_registry.values():
-            self.llm_tools.append(sa.tool_schema())
-            self.tools_dict[sa.name] = {"function": None, "description": sa.description, "subagent": True}
 
         self.enable_skills = bool(getattr(args, "enable_skills", False))
         if self.enable_skills:
             # list/create/run_skill + the scoped read/write_skill_file tools.
-            self.tools_dict.update(skills.get_skills_tools_dict(self.allowed_dir))
-            self.llm_tools.extend(skills.get_skills_tools(self.allowed_dir))
-            self.tools_dict.update(skills.get_skills_file_tools_dict(self.allowed_dir))
-            self.llm_tools.extend(skills.get_skills_file_tools(self.allowed_dir))
+            registry.add_functions(
+                skills.get_skills_tools_dict(self.allowed_dir), source="skills")
+            registry.add_functions(
+                skills.get_skills_file_tools_dict(self.allowed_dir),
+                source="skills")
 
         # Background tasks are opt-in: --background (or --all) plus shell
         # execution or sub-agents. A background session (a sub-agent child)
@@ -1354,9 +1364,10 @@ class AgentSession:
             and not getattr(self, "background_mode", False)
             and (shell_execution_enabled(args) or self.enable_subagents))
         if self.enable_background:
-            self.tools_dict.update(background_mod.background_tools_dict(
-                self.background_tasks, self._run_background_subagent))
-            self.llm_tools.extend(background_mod.background_tools())
+            registry.add_functions(
+                background_mod.background_tools_dict(
+                    self.background_tasks, self._run_background_subagent),
+                source="background")
 
         # Structured dynamic todo tracking is orthogonal to plan mode, shell
         # and the scratchpad. Its store lives in the session cache, not the
@@ -1368,12 +1379,29 @@ class AgentSession:
             if self.todo_store is None or self.todo_store.path != expected:
                 self.todo_store = todos_mod.TodoStore(self.session_dir)
             todo_functions = todos_mod.todo_functions(self.todo_store)
-            self.tools_dict.update(
-                tools.util_get_tools_dict(functions=todo_functions))
-            self.llm_tools.extend(
-                tools.util_get_tools(functions=todo_functions))
+            registry.add_functions(todo_functions, source="todos")
         else:
             self.todo_store = None
+
+        # Register sub-agents as normal registry tools so allowed/forbidden
+        # filtering applies uniformly (no separate schema bypass).
+        for sa in self.subagents_registry.values():
+            schema = sa.tool_schema().get("function", {}).get("parameters")
+            try:
+                registry.register_object(
+                    sa.name, sa.description, parameters=schema,
+                    source="subagent", subagent=True)
+            except ValueError as exc:
+                registry.errors.append(str(exc))
+                self.console.note(f"Sub-agent tool: {exc}", "warn")
+
+        # External tool providers (--tools-dir / MINI_CODE_TOOLS_DIR).
+        self.tool_provider_errors = registry_mod.load_external_tools(
+            registry, args, console=self.console)
+        self.tool_registry = registry
+
+        self.tools_dict, self.llm_tools = registry.materialize(
+            allowed_tools=allowed_tools, forbidden_tools=forbidden)
 
 
     def _prepare_agent_files(self):
@@ -4098,7 +4126,7 @@ class AgentSession:
         # call. Always stopped (finally) so it can never leak into the next turn.
 
         try:
-            for call in tool_calls:
+            for index, call in enumerate(tool_calls):
                 function = (call or {}).get("function") or {}
                 name = function.get("name", "?")
                 try:
@@ -4107,20 +4135,34 @@ class AgentSession:
                     params = {}
                 if not isinstance(params, dict):
                     params = {}
-                call_id = (call or {}).get("id", "") or ""
+                call_id = (call or {}).get("id") or f"call-{index}"
                 started = time.monotonic()
                 self._log_tool_call(call_id, name, params)
+                hook = getattr(self.console, "tool_call_started", None)
+                if hook is not None:
+                    hook(call_id, name, params)
                 self._begin_activity(f"running tool {name}")
                 self._last_tool_result_text = ""
+                completed = False
                 try:
                     self._run_one_tool_call(call)
+                    completed = True
                 finally:
                     self._end_activity()
+                    finished = getattr(self.console, "tool_call_finished", None)
+                    result = self._last_tool_result_text
+                    if not completed:
+                        result = "Error: cancelled by user."
+                    if finished is not None:
+                        finished(call_id, name, params, result,
+                                 completed=completed,
+                                 duration=time.monotonic() - started)
                     self._log_tool_result(
-                        call_id, name, params, self._last_tool_result_text,
+                        call_id, name, params, result,
                         (time.monotonic() - started) * 1000.0)
-                self._note_tool_outcome(name, params,
-                                        self._last_tool_result_text)
+                if completed:
+                    self._note_tool_outcome(name, params,
+                                            self._last_tool_result_text)
         finally:
             self.console.stop_tool_call()
         self._inject_runtime_recovery()
@@ -4245,8 +4287,13 @@ class AgentSession:
             tier = reason = None
 
         # 3) Permission prompt. Either the user asked for prompts on every call,
-        #    or the shell-safety classifier flagged this command as risky (ASK).
-        if needs_permission(self.args, shell_cmd, tier):
+        #    the shell-safety classifier flagged this command as risky (ASK), or
+        #    an external tool provider declared that it requires approval.
+        entry = self.tools_dict.get(name) or {}
+        needs_approval = bool(entry.get("requires_permission")) and not sudo_disables_prompts(self.args)
+        always_allowed = name in getattr(self, "session_allowed_tools", set())
+        if (not always_allowed
+                and (needs_permission(self.args, shell_cmd, tier) or needs_approval)):
             if self.background_mode:
                 # A sub-agent has no human to ask (and forwarding the prompt to
                 # the parent would hang an unattended parent). Refuse instead of
@@ -4368,6 +4415,7 @@ class AgentSession:
             self.token_stats, self.cache_dir, self.unique_id, self.history_index))
         total_path = attempt("session usage", lambda: save_total_usage(
             self.total_usage, self.cache_dir, self.unique_id))
+        attempt("session metadata", lambda: write_session_info(self))
         if usage_path or total_path:
             self.console.note(
                 f"Saved usage to: {usage_path} (session total: {total_path})", "info")
@@ -4582,6 +4630,10 @@ class AgentSession:
                         api_key=self.api_key,
                         timeout=self.args.llm_timeout,
                         console=self.console,
+                        stream_callback=getattr(
+                            self.console, "stream_delta", None),
+                        cancel_check=getattr(
+                            self.console, "is_cancelled", None),
                     ))
         finally:
             self.console.stop_thinking()
@@ -4742,6 +4794,12 @@ def main():
             sys.stderr.write(
                 f"Exported {summary['examples']} {summary['mode']} example(s)\n")
         return 0
+    if getattr(args, "list_sessions", False):
+        from . import protocol
+        return protocol.run_list_sessions(args)
+    if getattr(args, "protocol", False):
+        from . import protocol
+        return protocol.run_protocol(args)
     # Startup deliberately does not load previous-session settings: the resume
     # offer comes first, then the chosen session imports its own settings.
     session = AgentSession(args, defer_model=True)

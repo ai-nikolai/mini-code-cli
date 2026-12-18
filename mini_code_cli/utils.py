@@ -7,12 +7,90 @@ import time
 #: ``text``, ``json()`` and ``raise_for_status()`` -- so mini-code has no
 #: required third-party dependency. It started as the fallback for bare
 #: benchmark images; it is now the only path.
+import os
+import queue
 import socket
+import ssl
+import threading
 import urllib.error
 import urllib.request
+from contextlib import closing
+
+def _ssl_ca_candidates():
+    seen = set()
+    candidates = []
+    def add(path):
+        if not path:
+            return
+        path = os.path.expanduser(str(path))
+        if path not in seen:
+            seen.add(path)
+            candidates.append(path)
+    for env in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+        add(os.environ.get(env))
+    try:
+        import certifi
+        add(certifi.where())
+    except Exception:
+        pass
+    try:
+        paths = ssl.get_default_verify_paths()
+        add(paths.cafile)
+        add(paths.capath)
+    except Exception:
+        pass
+    for path in (
+        "/etc/ssl/cert.pem",
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/certs",
+        "/opt/homebrew/etc/openssl@3/cert.pem",
+        "/opt/homebrew/etc/ca-certificates/cert.pem",
+        "/opt/homebrew/etc/openssl@1.1/cert.pem",
+        "/usr/local/etc/openssl@3/cert.pem",
+        "/usr/local/etc/openssl@1.1/cert.pem",
+        "/usr/local/etc/ca-certificates/cert.pem",
+    ):
+        add(path)
+    return candidates
+
+
+_SSL_CONTEXT = None
+
+
+def _ssl_context():
+    """Shared verified TLS context with fallbacks for frozen/macOS builds.
+
+    PyInstaller bundles do not always inherit the interpreter's CA bundle
+    path, which leads to ``CERTIFICATE_VERIFY_FAILED: unable to get local
+    issuer certificate``. Load system/certifi/env CA bundles explicitly.
+    """
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is not None:
+        return _SSL_CONTEXT
+    context = ssl.create_default_context()
+    for candidate in _ssl_ca_candidates():
+        try:
+            if os.path.isfile(candidate):
+                context.load_verify_locations(cafile=candidate)
+            elif os.path.isdir(candidate):
+                context.load_verify_locations(capath=candidate)
+            else:
+                continue
+            if context.get_ca_certs():
+                break
+        except (OSError, ssl.SSLError):
+            continue
+    _SSL_CONTEXT = context
+    return context
+
 
 class RequestException(Exception):
     """Stand-in for ``requests.exceptions.RequestException``."""
+
+
+class LLMCancelled(Exception):
+    """Raised when the active transport cancel_check fires mid-request."""
 
 class _Response:
     """The slice of ``requests.Response`` this module relies on."""
@@ -44,7 +122,11 @@ def _request(method, url, headers=None, payload=None, timeout=None):
     request = urllib.request.Request(url, data=data,
                                      headers=prepared_headers, method=method)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as handle:
+        with urllib.request.urlopen(
+                request, timeout=timeout,
+                context=(_ssl_context()
+                         if request.full_url.lower().startswith("https://")
+                         else None)) as handle:
             response = _Response(handle.status, handle.read())
     except urllib.error.HTTPError as error:
         # An HTTP status is a *response*, not a transport failure: the caller
@@ -245,9 +327,267 @@ def _retryable_request_failure(response):
     return status == 429 or (isinstance(status, int) and status >= 500)
 
 
+def _parse_completion_payload(body):
+    """Parse a non-streaming ``/v1/chat/completions`` JSON body."""
+    choice = (body.get("choices") or [{}])[0] or {}
+    result = choice.get("message") or {}
+    content = result.get("content", "")
+    tool_calls = result.get("tool_calls", []) or []
+    reasoning_content = result.get("reasoning_content")
+    usage = body.get("usage", {}) or {}
+    prompt_tokens = coerce_usage_int(usage.get("prompt_tokens", 0))
+    completion_tokens = coerce_usage_int(usage.get("completion_tokens", 0))
+    total_tokens = coerce_usage_int(
+        usage.get("total_tokens",
+                  coerce_usage_int(usage.get("prompt_tokens"))
+                  + coerce_usage_int(usage.get("completion_tokens"))))
+    return content, tool_calls, {
+        "finish_reason": choice.get("finish_reason"),
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+    }, reasoning_content
+
+
+def _abort_handle(handle):
+    """Close a response and its socket, unblocking a reader thread."""
+    try:
+        sock = handle.fp.raw._sock
+    except Exception:
+        sock = None
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+    try:
+        handle.close()
+    except Exception:
+        pass
+
+
+def _read_with_cancel(handle, read_fn, cancel_check):
+    """Yield non-empty reads from ``read_fn`` while polling ``cancel_check``.
+
+    Reads run on a background thread using the connection's real timeout.
+    Short ``sock.settimeout`` polls used to be used here, but a timed-out
+    socket turns into an unreadable object in Python (``cannot read from
+    timed out object``) the next time the stream stalls between SSE chunks.
+    Polling a queue instead keeps the stream readable while still allowing a
+    cancelled request to abort promptly.
+    """
+    if cancel_check is None:
+        while True:
+            item = read_fn()
+            if not item:
+                return
+            yield item
+    items = queue.Queue()
+    stop = threading.Event()
+
+    def _reader():
+        try:
+            while not stop.is_set():
+                item = read_fn()
+                if not item:
+                    break
+                items.put(("data", item))
+        except BaseException as exc:  # noqa: BLE001 -- handed to the consumer
+            if not stop.is_set():
+                items.put(("error", exc))
+        finally:
+            items.put(("done", None))
+
+    thread = threading.Thread(
+        target=_reader, name="mini-code-llm-stream", daemon=True)
+    thread.start()
+    try:
+        while True:
+            if cancel_check():
+                raise LLMCancelled()
+            try:
+                kind, payload = items.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if kind == "data":
+                yield payload
+            elif kind == "error":
+                if cancel_check():
+                    raise LLMCancelled()
+                if isinstance(payload, LLMCancelled):
+                    raise payload
+                raise RequestException(str(payload)) from payload
+            else:
+                return
+    finally:
+        stop.set()
+        if thread.is_alive():
+            _abort_handle(handle)
+
+
+def _stream_chat_completion(url, headers, payload, timeout, on_delta,
+                            cancel_check=None):
+    """POST a streaming chat-completion request.
+
+    Returns ``(response, parsed)``.  ``response`` is ``None`` when the request
+    produced a usable completion (``parsed`` holds the 4-tuple); otherwise
+    ``response`` is a ``_Response`` carrying the HTTP error for the caller's
+    normal error/retry handling.
+
+    Handles both SSE (``text/event-stream``) and servers that ignore ``stream``
+    and answer with a regular JSON body.  When ``cancel_check`` is given it is
+    polled while waiting for stream data so a client can cancel an in-flight
+    request promptly without disturbing the socket timeout.
+    """
+    request = urllib.request.Request(
+        url, data=json.dumps(payload).encode("utf-8"),
+        headers=prepared_headers_copy(headers), method="POST")
+    try:
+        handle = urllib.request.urlopen(
+            request, timeout=timeout,
+            context=(_ssl_context()
+                     if str(url).lower().startswith("https://") else None))
+    except urllib.error.HTTPError as error:
+        body = error.read() if hasattr(error, "read") else b""
+        response = _Response(error.code, body)
+        response.url = url
+        return response, None
+    except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as error:
+        raise RequestException(str(error)) from error
+
+    def _read_lines():
+        with closing(_read_with_cancel(
+                handle, handle.readline, cancel_check)) as lines:
+            for raw_line in lines:
+                yield raw_line
+
+    content_type = (handle.headers.get("Content-Type") or "").lower()
+    if "application/json" in content_type:
+        try:
+            chunks = []
+            with closing(_read_with_cancel(
+                    handle, lambda: handle.read(65536),
+                    cancel_check)) as pieces:
+                for piece in pieces:
+                    chunks.append(piece)
+            body = b"".join(chunks)
+            response = _Response(getattr(handle, "status", 200), body)
+            response.url = url
+            if response.status_code >= 400:
+                return response, None
+            return None, _parse_completion_payload(response.json())
+        finally:
+            try:
+                handle.close()
+            except Exception:
+                pass
+
+    content_parts = []
+    reasoning_parts = []
+    saw_reasoning = False
+    assembled_calls = {}
+    finish_reason = None
+    usage = None
+    try:
+        for raw_line in _read_lines():
+            line = raw_line.decode("utf-8", "replace").strip()
+            if not line or not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data)
+            except (ValueError, TypeError) as exc:
+                raise RequestException(
+                    f"malformed SSE JSON chunk: {oneline(data, 120)}") from exc
+            if not isinstance(chunk, dict):
+                continue
+            if chunk.get("usage"):
+                usage = chunk.get("usage")
+            choices = chunk.get("choices") or []
+            if not choices:
+                continue
+            choice = choices[0] or {}
+            if choice.get("finish_reason"):
+                finish_reason = choice.get("finish_reason")
+            delta = choice.get("delta")
+            if delta is None:
+                delta = choice.get("message") or {}
+            if not isinstance(delta, dict):
+                continue
+            text = delta.get("content")
+            if text:
+                content_parts.append(str(text))
+                try:
+                    on_delta("content", str(text))
+                except Exception:
+                    pass
+            rtext = delta.get("reasoning_content")
+            if rtext is not None:
+                saw_reasoning = True
+                if rtext:
+                    reasoning_parts.append(str(rtext))
+                    try:
+                        on_delta("reasoning", str(rtext))
+                    except Exception:
+                        pass
+            for tc in delta.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                idx = tc.get("index", 0)
+                slot = assembled_calls.setdefault(idx, {
+                    "id": "", "type": "function",
+                    "function": {"name": "", "arguments": ""},
+                })
+                if tc.get("id"):
+                    slot["id"] = tc.get("id")
+                if tc.get("type"):
+                    slot["type"] = tc.get("type")
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    slot["function"]["name"] += str(fn.get("name"))
+                if fn.get("arguments"):
+                    args = fn.get("arguments")
+                    slot["function"]["arguments"] += (
+                        args if isinstance(args, str) else json.dumps(args))
+    finally:
+        try:
+            handle.close()
+        except Exception:
+            pass
+
+    usage = usage or {}
+    prompt_tokens = coerce_usage_int(usage.get("prompt_tokens", 0))
+    completion_tokens = coerce_usage_int(usage.get("completion_tokens", 0))
+    total_tokens = coerce_usage_int(
+        usage.get("total_tokens",
+                  coerce_usage_int(usage.get("prompt_tokens"))
+                  + coerce_usage_int(usage.get("completion_tokens"))))
+    tool_calls = [assembled_calls[key] for key in sorted(assembled_calls)]
+    if not tool_calls:
+        tool_calls = []
+    content = "".join(content_parts)
+    reasoning_content = ("".join(reasoning_parts) if saw_reasoning else None)
+    return None, (content, tool_calls, {
+        "finish_reason": finish_reason,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+    }, reasoning_content)
+
+
+def prepared_headers_copy(headers):
+    return dict(headers or {})
+
+
 def call_openai_server(messages, max_tokens=2048, temperature=0.0, model="default",
                        server_url=None, api_key=None, tools=None, timeout=300,
-                       console=None):
+                       console=None, stream_callback=None, cancel_check=None):
     """Query an OpenAI-compatible server (local or remote) using ``requests``.
 
     Supports authentication via API key if provided.
@@ -304,6 +644,13 @@ def call_openai_server(messages, max_tokens=2048, temperature=0.0, model="defaul
     # exponential backoff; a non-retryable failure is reported immediately.
     last_error = None
     last_response = None
+    stream_emitted = False
+
+    def tracked_stream_callback(kind, text):
+        nonlocal stream_emitted
+        stream_emitted = True
+        stream_callback(kind, text)
+
     for attempt in range(1, LLM_MAX_ATTEMPTS + 1):
         # Bound up front so that a failure *during* the request itself (a
         # timeout, a refused connection, DNS failure, ...) does not leave
@@ -312,52 +659,48 @@ def call_openai_server(messages, max_tokens=2048, temperature=0.0, model="defaul
         # value".
         response = None
         try:
-            response = requests.post(
-                url,
-                headers=headers,
-                json=payload,
-                timeout=timeout
-            )
+            if stream_callback is not None:
+                stream_payload = dict(payload)
+                stream_payload["stream"] = True
+                stream_payload["stream_options"] = {"include_usage": True}
+                response, parsed = _stream_chat_completion(
+                    url, headers, stream_payload, timeout,
+                    tracked_stream_callback, cancel_check=cancel_check)
+                if response is None:
+                    return parsed
+                if response.status_code in (400, 422):
+                    # Some servers do not understand ``stream_options``; retry a
+                    # plain streamed request before giving up on streaming.
+                    response, parsed = _stream_chat_completion(
+                        url, headers, dict(payload, stream=True), timeout,
+                        tracked_stream_callback, cancel_check=cancel_check)
+                    if response is None:
+                        return parsed
+                if response.status_code != 429 and 400 <= response.status_code < 500:
+                    # Streaming rejected outright: fall back to a regular request.
+                    response = None
+            if response is None:
+                response = requests.post(
+                    url,
+                    headers=headers,
+                    json=payload,
+                    timeout=timeout
+                )
             response.raise_for_status()
 
             # Parse the body once: a second ``response.json()`` call re-decodes it
             # and can raise on a server that sends a slightly different body.
             body = response.json()
-            choice = body.get("choices", [{}])[0] or {}
-            result = choice.get("message", {})
-            content = result.get("content", "")
-            tool_calls = result.get("tool_calls", [])
-            # Thinking-mode servers return the chain of thought next to ``content``.
-            # Keep it verbatim (including an empty string, which is what such a
-            # model returns when it produced no reasoning) and keep it *distinct*
-            # from the reply. ``None`` means "this server/model did not return the
-            # field" -- in that case the caller omits it rather than inventing a
-            # value, since a fabricated reasoning_content would be sent back as if
-            # the model had produced it.
-            reasoning_content = result.get("reasoning_content")
+            return _parse_completion_payload(body)
 
-            # Token usage, when the server reports it (many local servers do not).
-            usage = body.get("usage", {}) or {}
-            prompt_tokens = coerce_usage_int(usage.get("prompt_tokens", 0))
-            completion_tokens = coerce_usage_int(usage.get("completion_tokens", 0))
-            total_tokens = coerce_usage_int(
-                usage.get("total_tokens",
-                          coerce_usage_int(usage.get("prompt_tokens"))
-                          + coerce_usage_int(usage.get("completion_tokens"))))
-
-            return content, tool_calls, {
-                # "stop" is a finished answer, "length" means the reply was cut off by
-                # the output-token cap -- often a thinking model that spent the whole
-                # budget on reasoning and never got to a tool call. The agent loop
-                # needs to tell those apart, or a truncated turn silently ends a run.
-                "finish_reason": choice.get("finish_reason"),
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": total_tokens,
-            }, reasoning_content
-
+        except LLMCancelled:
+            raise
         except requests.exceptions.RequestException as e:
             last_error, last_response = e, response
+            if stream_emitted:
+                # Partial output already reached the UI; retrying would
+                # duplicate deltas in the transcript.
+                break
             if attempt < LLM_MAX_ATTEMPTS and _retryable_request_failure(response):
                 delay = min(LLM_RETRY_BACKOFF_SECONDS * (2 ** (attempt - 1)),
                             LLM_MAX_RETRY_BACKOFF_SECONDS)
