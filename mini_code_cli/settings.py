@@ -72,6 +72,9 @@ class SettingSpec:
     choices: tuple[str, ...] = ()
     mutable: bool = True
     cache: str = "none"
+    label: str = ""
+    help: str = ""
+    choice_help: dict[str, str] = field(default_factory=dict)
 
 
 #: Display groups, in table order. Every mutable setting appears exactly once.
@@ -97,54 +100,181 @@ GROUP_BY_ATTR = {
 
 def _specs():
     # The order follows SETTINGS_GROUPS; /settings numbers are 1-based in this
-    # order.
+    # order. Labels/help/choice_help are the single source of truth shared by
+    # the CLI, protocol clients and docs/SETTINGS.md.
     return (
-        SettingSpec("model", "model", "str", None, cache="model"),
-        SettingSpec("url", "url", "str", DEFAULT_MODEL_URL, cache="model"),
-        SettingSpec("api-key", "api_key", "str", "", mutable=True,
-                    cache="model"),
-        SettingSpec("temperature", "temperature", "float",
-                    DEFAULT_TEMPERATURE),
-        SettingSpec("max-tokens", "max_tokens", "int", None),
-        SettingSpec("max-context-tokens", "max_context_tokens", "int", None),
-        SettingSpec("plan", "plan", "bool", False, cache="prompt"),
-        SettingSpec("plan-strategy", "plan_strategy", "choice",
-                    planning.DEFAULT_PLAN_STRATEGY,
-                    choices=planning.PLAN_STRATEGIES, cache="prompt"),
-        SettingSpec("strict-verify", "strict_verify", "bool", False),
-        SettingSpec("allow-nudge", "allow_nudge", "bool", False),
-        SettingSpec("nudge-limit", "nudge_limit", "int", 1),
-        SettingSpec("compaction-strategy", "compaction_strategy", "choice",
-                    compaction_mod.DEFAULT_COMPACTION_STRATEGY,
-                    choices=compaction_mod.strategy_choices()),
-        SettingSpec("enable-shell", "enable_shell", "bool", False,
-                    cache="tools"),
-        SettingSpec("enable-subagents", "enable_subagents", "bool", False,
-                    cache="tools"),
-        SettingSpec("enable-skills", "enable_skills", "bool", False,
-                    cache="tools"),
-        SettingSpec("sudo", "sudo", "bool", False),
-        SettingSpec("ask-permission", "ask_permission", "bool", False),
-        SettingSpec("background", "background", "bool", False, cache="tools"),
-        SettingSpec("tool-timeout", "tool_timeout", "int",
-                    DEFAULT_TOOL_TIMEOUT),
-        SettingSpec("llm-timeout", "llm_timeout", "int", DEFAULT_HTTP_TIMEOUT),
-        SettingSpec("verbose", "verbose", "bool", False),
-        SettingSpec("runtime-strategy", "runtime_strategy", "choice",
-                    recovery.DEFAULT_RUNTIME_STRATEGY,
-                    choices=recovery.RUNTIME_STRATEGIES),
-        SettingSpec("dynamic-todo-tracking", "dynamic_todo_tracking", "bool",
-                    False, cache="tools"),
-        SettingSpec("auto-mode", "auto_mode", "bool", False),
-        SettingSpec("scratchpad", "scratchpad", "bool", False, cache="prompt"),
+        SettingSpec(
+            "model", "model", "str", None, cache="model",
+            label="Model",
+            help="Model id served by the endpoint. Leave blank to let mini-code detect one."),
+        SettingSpec(
+            "url", "url", "str", DEFAULT_MODEL_URL, cache="model",
+            label="Server URL",
+            help="OpenAI-compatible chat-completions endpoint, e.g. http://localhost:30000 or https://api.deepseek.com."),
+        SettingSpec(
+            "api-key", "api_key", "str", "", mutable=True, cache="model",
+            label="API key",
+            help="Stored with this session by mini-code in settings.json (mode 0600). Prefer providers to manage keys."),
+        SettingSpec(
+            "temperature", "temperature", "float", DEFAULT_TEMPERATURE,
+            label="Temperature",
+            help="Sampling temperature for model replies (0 = deterministic)."),
+        SettingSpec(
+            "max-tokens", "max_tokens", "int", None,
+            label="Max reply tokens",
+            help="Maximum output tokens per reply. Blank derives the default from the model."),
+        SettingSpec(
+            "max-context-tokens", "max_context_tokens", "int", None,
+            label="Compaction budget",
+            help="Input-token budget before history is compacted. Blank derives it from the model context window minus reply reserve."),
+        SettingSpec(
+            "plan", "plan", "bool", False, cache="prompt",
+            label="Plan mode",
+            help="Keep CURRENT_GOAL.md and CURRENT_PLAN.md and run planning/verification steps."),
+        SettingSpec(
+            "plan-strategy", "plan_strategy", "choice",
+            planning.DEFAULT_PLAN_STRATEGY,
+            choices=planning.PLAN_STRATEGIES, cache="prompt",
+            label="Plan strategy",
+            help="How plan mode authors, reviews and verifies plans.",
+            choice_help={
+                "plan-verify2": "Author a plan, verify work with a machine-readable DONE/INCOMPLETE verdict, and skip the final step on DONE.",
+                "plan-verify": "Author a plan, review it when work settles, and keep the final step only when it calls a tool.",
+                "plan-verify-step": "Author a plan, review it, and always run one final step.",
+                "open-plan": "The agent maintains its own plan document under the working directory; the loop does not author or review it.",
+            }),
+        SettingSpec(
+            "strict-verify", "strict_verify", "bool", False,
+            label="Strict verification",
+            help="Use evidence-based verification prompts for planning/review stages; unproven requirements count as unfinished."),
+        SettingSpec(
+            "allow-nudge", "allow_nudge", "bool", False,
+            label="Allow continuation nudge",
+            help="In plan mode, ask text-only replies to continue (or answer DONE) before reviewing the plan."),
+        SettingSpec(
+            "nudge-limit", "nudge_limit", "int", 1,
+            label="Nudge limit",
+            help="Maximum continuation nudges per text-only stop."),
+        SettingSpec(
+            "compaction-strategy", "compaction_strategy", "choice",
+            compaction_mod.DEFAULT_COMPACTION_STRATEGY,
+            choices=compaction_mod.strategy_choices(),
+            label="Compaction strategy",
+            help="What survives when history is compacted at the context limit.",
+            choice_help={
+                "summarise": "Summary only (default): replace older turns with an LLM-written summary.",
+                "predict-files": "Summary plus re-reading the files the model predicts it still needs.",
+                "predict-messages": "Summary plus the original messages the model predicts are worth keeping.",
+            }),
+        SettingSpec(
+            "enable-shell", "enable_shell", "bool", False, cache="tools",
+            label="Shell execution",
+            help="Allow run_shell_command. Destructive commands are still refused and risky ones ask for confirmation."),
+        SettingSpec(
+            "enable-subagents", "enable_subagents", "bool", False, cache="tools",
+            label="Sub-agents",
+            help="Expose built-in sub-agent tools that delegate work to nested sessions."),
+        SettingSpec(
+            "enable-skills", "enable_skills", "bool", False, cache="tools",
+            label="Skills",
+            help="Expose .mini skills tools, including run_skill (Python execution in the skill directory)."),
+        SettingSpec(
+            "sudo", "sudo", "bool", False,
+            label="Sudo mode",
+            help="Skip permission prompts for non-destructive tool calls. DENY-tier commands are still blocked."),
+        SettingSpec(
+            "ask-permission", "ask_permission", "bool", False,
+            label="Ask permission",
+            help="Ask for approval before every tool call."),
+        SettingSpec(
+            "background", "background", "bool", False, cache="tools",
+            label="Background tasks",
+            help="Allow long-running shell commands and sub-agents via the background tool."),
+        SettingSpec(
+            "tool-timeout", "tool_timeout", "int", DEFAULT_TOOL_TIMEOUT,
+            label="Tool timeout (seconds)",
+            help="Wall-clock limit for a single tool call."),
+        SettingSpec(
+            "llm-timeout", "llm_timeout", "int", DEFAULT_HTTP_TIMEOUT,
+            label="LLM timeout (seconds)",
+            help="HTTP timeout for model server requests (reasoning models can be slow)."),
+        SettingSpec(
+            "verbose", "verbose", "bool", False,
+            label="Verbose output",
+            help="Show full tool parameters/results and informational notes."),
+        SettingSpec(
+            "runtime-strategy", "runtime_strategy", "choice",
+            recovery.DEFAULT_RUNTIME_STRATEGY,
+            choices=recovery.RUNTIME_STRATEGIES,
+            label="Recovery strategy",
+            help="How the loop reacts when a tool call fails repeatedly.",
+            choice_help={
+                "normal": "No automatic recovery prompts.",
+                "prompt-change": "After 3 consecutive failures, prompt the model to rethink its approach.",
+                "prompt-change-plan": "Same as prompt-change, and also start a fresh plan for the current goal.",
+            }),
+        SettingSpec(
+            "dynamic-todo-tracking", "dynamic_todo_tracking", "bool", False,
+            cache="tools",
+            label="Todo tracking",
+            help="Expose todo_write / todo_update / todo_list backed by a session-local todo list."),
+        SettingSpec(
+            "auto-mode", "auto_mode", "bool", False,
+            label="Auto mode",
+            help="Keep calling the model through tool steps until no tool calls remain."),
+        SettingSpec(
+            "scratchpad", "scratchpad", "bool", False, cache="prompt",
+            label="Scratchpad",
+            help="Give the agent .mini/SCRATCHPAD.md and permission to create scratch files."),
     )
-
 
 SPECS = _specs()
 BY_NAME = {spec.name: spec for spec in SPECS}
 ALIASES = {spec.attr: spec.name for spec in SPECS}
 ALIASES.update({"skills": "enable-skills", "subagents": "enable-subagents",
                 "ask_permission": "ask-permission"})
+
+
+def schema():
+    """Return a JSON-serialisable description of every setting + group."""
+    ordered = []
+    by_attr = {spec.attr: spec for spec in SPECS}
+    for title, attrs in SETTINGS_GROUPS:
+        rows = []
+        for name in attrs:
+            spec = by_attr.get(name) or BY_NAME[name]
+            rows.append({
+                "name": spec.name,
+                "attr": spec.attr,
+                "kind": spec.kind,
+                "default": spec.default,
+                "choices": list(spec.choices),
+                "choice_help": dict(spec.choice_help),
+                "mutable": spec.mutable,
+                "cache": spec.cache,
+                "label": spec.label or spec.name,
+                "help": spec.help,
+            })
+        ordered.append({"name": title, "settings": rows})
+    return {
+        "version": SETTINGS_VERSION,
+        "groups": ordered,
+        "immutable": [{"name": name, "label": label}
+                      for name, label in IMMUTABLE],
+        "presets": {"all": sorted(ALL_PRESET), "super": sorted(SUPER_PRESET)},
+    }
+
+
+def load_settings_file(session_dir):
+    """Load a session's settings.json (missing/corrupt -> defaults)."""
+    return Settings.load(session_dir)
+
+
+def save_settings_file(session_dir, value):
+    """Persist a Settings instance to session_dir and return settings.json."""
+    if not isinstance(value, Settings):
+        value = Settings.load(session_dir)
+    return value.save(session_dir)
 
 #: Settings that require a new process/session and are shown by /settings.
 IMMUTABLE = (
@@ -626,6 +756,9 @@ class Settings:
                 "mutable": spec.mutable,
                 "cache": spec.cache,
                 "group": GROUP_BY_ATTR.get(spec.attr, "Other"),
+                "label": spec.label or spec.name,
+                "help": spec.help,
+                "choice_help": dict(spec.choice_help),
                 "spec": spec,
             })
         return rows

@@ -685,19 +685,13 @@ def list_sessions(cache_dir=None, allowed_dir=None):
     Sorted newest first.  Never raises: unreadable/invalid folders are skipped.
     """
     from .persistence import (
+        iter_session_dirs,
         load_summary_from_dir,
         load_history_with_index,
         load_total_usage_from_dir,
     )
 
-    root = os.path.expanduser(cache_dir or DEFAULT_CACHE_LOCATION)
     result = []
-    if not os.path.isdir(root):
-        return result
-    try:
-        names = os.listdir(root)
-    except OSError:
-        return result
     last_ptr = None
     if allowed_dir:
         try:
@@ -705,10 +699,8 @@ def list_sessions(cache_dir=None, allowed_dir=None):
             last_ptr = load_last_session_pointer(allowed_dir)
         except Exception:
             last_ptr = None
-    for name in names:
-        directory = os.path.join(root, name)
-        if not os.path.isdir(directory):
-            continue
+    for directory in iter_session_dirs(cache_dir):
+        name = os.path.basename(os.path.normpath(directory))
         summary = load_summary_from_dir(directory)
         if summary is None:
             continue
@@ -954,6 +946,9 @@ def _make_session(args, console):
                             "group": row.get("group"),
                             "kind": getattr(row.get("spec"), "kind", None),
                             "choices": list(getattr(row.get("spec"), "choices", ()) or ()),
+                            "label": row.get("label") or row.get("name"),
+                            "help": row.get("help") or "",
+                            "choice_help": dict(row.get("choice_help") or {}),
                         })
                     self.console.emit_event(
                         {"type": "result", "id": cid, "ok": True,

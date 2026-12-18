@@ -55,6 +55,41 @@ def history_dir(cache_dir, session_name=""):
     return os.path.join(cache_dir, session_name)
 
 
+SESSION_SCAN_SKIP = frozenset({
+    "event_blobs", "background", "subagents", "workspaces",
+})
+
+
+def iter_session_dirs(cache_dir=None, max_depth=2):
+    """Yield restorable session directories under the cache dir.
+
+    Ordinary sessions live directly at ``<cache>/<session-id>``. Host-scoped
+    exports may live under ``<cache>/hosts/<host-id>/<session-id>``; recursion
+    is limited and known non-session folders are skipped.
+    """
+    root = os.path.abspath(os.path.expanduser(
+        cache_dir or DEFAULT_CACHE_LOCATION))
+    if not os.path.isdir(root):
+        return
+    def walk(directory, depth):
+        try:
+            names = sorted(os.listdir(directory))
+        except OSError:
+            return
+        for name in names:
+            if name.startswith(".") or name in SESSION_SCAN_SKIP:
+                continue
+            path = os.path.join(directory, name)
+            if not os.path.isdir(path):
+                continue
+            if os.path.isfile(os.path.join(path, "summary_history.json")):
+                yield path
+                continue
+            if depth < max_depth:
+                yield from walk(path, depth + 1)
+    yield from walk(root, 0)
+
+
 def resolve_session_dir(restore_session, cache_dir=None):
     """Resolve a ``--restore-session`` value to the session *directory* it names.
 
@@ -88,9 +123,14 @@ def resolve_session_dir(restore_session, cache_dir=None):
     if cache_dir:
         # A bare session id: look for it inside the cache dir. Only accept it
         # when it resolves to something real, so a typo'd path stays a typo.
-        under_cache = os.path.join(cache_dir, candidate)
+        expanded_cache = os.path.expanduser(str(cache_dir))
+        under_cache = os.path.join(expanded_cache, candidate)
         if os.path.isdir(under_cache):
             return under_cache
+        # Also find sessions under host-scoped subfolders (hosts/<host>/<id>).
+        for directory in iter_session_dirs(expanded_cache):
+            if os.path.basename(os.path.normpath(directory)) == candidate:
+                return directory
     return candidate
 
 
