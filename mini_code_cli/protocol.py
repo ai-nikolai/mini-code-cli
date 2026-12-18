@@ -60,6 +60,7 @@ import time
 import uuid
 
 from . import media
+from . import tokens as tokens_mod
 from . import ui
 from .config import DEFAULT_CACHE_LOCATION
 
@@ -865,6 +866,12 @@ def _make_session(args, console):
                 projected = self._projected_input_tokens()
             except Exception:
                 projected = None
+            try:
+                breakdown, estimated_tokens = (
+                    tokens_mod.reconciled_context_breakdown(
+                        self.messages, projected or 0))
+            except Exception:
+                breakdown, estimated_tokens = {}, projected or 0
             return {
                 "session_id": self.unique_id,
                 "session_dir": self.session_dir,
@@ -902,8 +909,10 @@ def _make_session(args, console):
                 "context": {
                     "fraction": fraction,
                     "projected_tokens": projected,
+                    "estimated_tokens": estimated_tokens,
                     "window": window,
                     "limit": limit,
+                    "breakdown": breakdown,
                 },
                 "busy": self.console.is_busy(),
             }

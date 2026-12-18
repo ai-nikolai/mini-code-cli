@@ -198,6 +198,11 @@ class ProtocolModeTest(unittest.TestCase):
             # Wait for the trailing state event.
             state = proc.read_until(lambda e: e.get("type") == "state")[-1]
             self.assertEqual(state["state"]["usage"]["total_tokens"], 11)
+            context = state["state"]["context"]
+            self.assertIn("breakdown", context)
+            self.assertIn("system prompt", context["breakdown"])
+            self.assertGreater(context["breakdown"]["system prompt"], 0)
+            self.assertGreater(context["estimated_tokens"], 0)
             # The request was streamed and carried the system prompt/tools.
             self.assertTrue(llm.requests[0].get("stream"))
             self.assertTrue(llm.requests[0].get("tools"))
