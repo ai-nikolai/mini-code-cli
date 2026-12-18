@@ -335,6 +335,44 @@ class ProtocolModeTest(unittest.TestCase):
             proc.close()
             llm.close()
 
+    def test_provider_protocol_commands(self):
+        llm = _MockLLM([{"text": "ok"}])
+        providers_file = os.path.join(self.tmp, "providers.json")
+        proc = ProtocolProcess(
+            llm.url, self.tmp,
+            extra_args=["--providers-file", providers_file])
+        try:
+            proc.read_until(lambda e: e.get("type") == "ready")
+            proc.send({"type": "command", "id": "p1",
+                       "command": "providers.set",
+                       "provider": {"name": "Mock Provider",
+                                    "base_url": llm.url,
+                                    "model": "mock-model",
+                                    "set_default": True}})
+            result = proc.read_until(
+                lambda e: e.get("type") == "result"
+                and e.get("id") == "p1")[-1]
+            self.assertTrue(result["ok"])
+            provider_id = result["provider"]["id"]
+            self.assertEqual(result["default_provider"], provider_id)
+            self.assertNotIn("mock-secret", json.dumps(result))
+            proc.send({"type": "command", "id": "p2",
+                       "command": "providers.use", "provider_id": provider_id})
+            used = proc.read_until(
+                lambda e: e.get("type") == "result"
+                and e.get("id") == "p2")[-1]
+            self.assertTrue(used["ok"])
+            proc.send({"type": "command", "id": "p3",
+                       "command": "providers.list"})
+            listing = proc.read_until(
+                lambda e: e.get("type") == "result"
+                and e.get("id") == "p3")[-1]
+            self.assertEqual([item["id"] for item in listing["providers"]],
+                             [provider_id])
+        finally:
+            proc.close()
+            llm.close()
+
     def test_strict_permission_responses(self):
         target = os.path.join(self.tmp, "denied.txt")
         llm = _MockLLM([
