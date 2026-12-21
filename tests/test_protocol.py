@@ -1,7 +1,7 @@
 """Tests for the headless NDJSON protocol mode, streaming and tool providers."""
 import json
 import os
-import select
+import queue
 import subprocess
 import sys
 import tempfile
@@ -124,6 +124,16 @@ class ProtocolProcess:
             stderr=subprocess.PIPE, text=True, bufsize=1,
             cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         self.events = []
+        self._lines = queue.Queue()
+        self._reader = threading.Thread(target=self._pump_stdout, daemon=True)
+        self._reader.start()
+
+    def _pump_stdout(self):
+        try:
+            for line in self.proc.stdout:
+                self._lines.put(line)
+        finally:
+            self._lines.put(None)
 
     def send(self, payload):
         self.proc.stdin.write(json.dumps(payload) + "\n")
@@ -132,15 +142,21 @@ class ProtocolProcess:
     def read_until(self, predicate, timeout=12.0):
         collected = []
         end = time.time() + timeout
-        while time.time() < end:
-            ready, _, _ = select.select([self.proc.stdout], [], [], 0.15)
-            if not ready:
-                if self.proc.poll() is not None:
+        while True:
+            remaining = end - time.time()
+            if remaining <= 0:
+                break
+            try:
+                line = self._lines.get(timeout=min(0.2, remaining))
+            except queue.Empty:
+                if self.proc.poll() is not None and self._lines.empty():
                     break
                 continue
-            line = self.proc.stdout.readline()
-            if not line:
+            if line is None:
                 break
+            line = line.strip()
+            if not line:
+                continue
             event = json.loads(line)
             collected.append(event)
             self.events.append(event)
