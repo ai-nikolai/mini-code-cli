@@ -10,7 +10,8 @@ import tempfile
 import unittest
 from unittest import mock
 
-from mini_code_cli import event_log, persistence, training, ui, utils
+from mini_code_cli import (event_log, persistence, prompt_cut, training, ui,
+                           utils)
 from mini_code_cli.agent_loop import AgentSession, maybe_compact
 
 
@@ -456,6 +457,141 @@ class SessionEventLogTest(unittest.TestCase):
         self.assertTrue(any(e["type"] == "llm_request"
                             and e["purpose"] == "compaction_summary"
                             for e in events))
+
+    def test_continuous_memory_rollover_logs_aligned_checkpoint_provenance(self):
+        args = make_args(self.workdir, self.cache_dir)
+        session = AgentSession(args, console=silent_console())
+        with mock.patch.object(utils, "determine_vllm_model",
+                               return_value=None):
+            session.start_session()
+        session.event_log.emit("marker")
+        messages = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "hi"},
+            {"role": "user", "content": "current"},
+        ]
+        stats = {"prompt_tokens": 0, "completion_tokens": 0,
+                 "total_tokens": 0, "llm_calls": 0, "tool_calls": 0}
+        with mock.patch.object(
+                utils, "call_openai_server",
+                side_effect=AssertionError("summariser must not be called")):
+            compacted, did_compact, new_index = maybe_compact(
+                messages, args.url, "test-model", None, 30, stats,
+                history_index=0, token_limit=1, console=silent_console(),
+                strategy="continuous_memory", event_log=session.event_log)
+        self.assertTrue(did_compact)
+        self.assertEqual(new_index, 1)
+        self.assertIn("CONTINUOUS MEMORY CHECKPOINT", compacted[1]["content"])
+        events = event_log.load_events(session.session_dir)
+        compaction = [e for e in events if e["type"] == "compaction"][-1]
+        self.assertEqual(compaction["strategy"], "continuous_memory")
+        self.assertIsNone(compaction["summary_sha256"])
+        self.assertEqual(compaction["message_sources"],
+                         ["system", "compaction_checkpoint", "kept_tail"])
+        self.assertEqual(len(compaction["message_hashes"]), len(compacted))
+        for message, digest in zip(compacted, compaction["message_hashes"]):
+            self.assertEqual(
+                event_log.load_blob(session.session_dir, digest)["content"],
+                message["content"])
+        self.assertFalse(any(
+            e["type"] == "llm_request"
+            and e["purpose"] == "compaction_summary" for e in events))
+
+    def test_prompt_cut_logs_cut_request_and_keeps_full_message_blob(self):
+        args = make_args(self.workdir, self.cache_dir)
+        args.prompt_cut_tokens = 1500
+        args.prompt_cut_mode = "stable"
+        args.prompt_cut_old_tool_chars = 200
+        args.prompt_cut_keep_tool_messages = 1
+        session = AgentSession(args, console=silent_console())
+        session.start_new_session()
+        full_output = "OLD-" + "x" * 6000
+        session._append_message(
+            {"role": "user", "content": "task"}, "user")
+        session._append_message(
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "a", "function": {"name": "run_shell_command",
+                                         "arguments": "{}"}}]}, "assistant")
+        session._append_message(
+            {"role": "tool", "tool_call_id": "a", "content": full_output},
+            "tool")
+        session._append_message(
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "b", "function": {"name": "run_shell_command",
+                                         "arguments": "{}"}}]}, "assistant")
+        session._append_message(
+            {"role": "tool", "tool_call_id": "b", "content": "recent"},
+            "tool")
+        stub = StubLLM([("done", [], USAGE, None)])
+        with mock.patch.object(utils, "call_openai_server", new=stub):
+            session._step()
+        sent = next(m for m in stub.calls[0] if m.get("tool_call_id") == "a")
+        self.assertLess(len(sent["content"]), 500)
+        original = next(m for m in session.messages
+                        if m.get("tool_call_id") == "a")
+        self.assertEqual(original["content"], full_output)
+        events = event_log.load_events(session.session_dir)
+        request = [e for e in events if e["type"] == "llm_request"
+                   and e["purpose"] == "main"][-1]
+        logged = event_log.load_request_messages(session.session_dir, request)
+        logged_tool = next(m for m in logged if m.get("tool_call_id") == "a")
+        self.assertEqual(logged_tool["content"], sent["content"])
+        message_event = [e for e in events if e["type"] == "message"
+                         and e.get("source") == "tool"][0]
+        stored = event_log.load_blob(session.session_dir,
+                                     message_event["message_sha256"])
+        self.assertEqual(stored["content"], full_output)
+
+    def test_grounded_verifier_evidence_logged_and_active_key_redacted(self):
+        secret = "sk-secret-evidence-value-123456"
+        args = make_args(self.workdir, self.cache_dir, plan=True,
+                         api_key=secret)
+        args.grounded_verify = True
+        args.verify_command = [f"printf 'evidence-marker {secret}'"]
+        session = AgentSession(args, console=silent_console())
+        session.start_new_session()
+        session._append_message(
+            {"role": "user", "content": "finish the task"}, "user")
+        stub = StubLLM([("STATUS: INCOMPLETE", [], USAGE, None)])
+        with mock.patch.object(utils, "call_openai_server", new=stub):
+            status, _summary = session._verify_plan_completion()
+        self.assertIsNotNone(status)
+        events = event_log.load_events(session.session_dir)
+        request = [e for e in events if e["type"] == "llm_request"
+                   and e["purpose"] == "plan_verify"][-1]
+        messages = event_log.load_request_messages(session.session_dir,
+                                                  request)
+        prompt_text = messages[0]["content"]
+        self.assertIn("evidence-marker", prompt_text)
+        self.assertNotIn(secret, prompt_text)
+        raw = open(os.path.join(session.session_dir, "events.jsonl"),
+                   encoding="utf-8").read()
+        self.assertNotIn(secret, raw)
+
+    def test_export_exact_classifies_clipped_synthetic_messages(self):
+        log = event_log.EventLog(self.cache_dir)
+        original = {
+            "role": "user",
+            "content": ("Plan verification (from CURRENT_PLAN.md):\n"
+                        + "x" * 5000),
+        }
+        log.record_message(original)
+        clipped = dict(original)
+        clipped["content"] = prompt_cut.clip_text(original["content"], 200)
+        request_id = log.log_llm_request(
+            "main",
+            [{"role": "system", "content": "sys"}, clipped],
+            model="m", segment=0)
+        log.log_llm_response(request_id, "main", content="ok", usage=USAGE,
+                             finish_reason="stop")
+        records = training.export_exact(self.cache_dir)
+        self.assertEqual(len(records), 1)
+        record = records[0]
+        self.assertEqual(record["messages"][1]["content"], clipped["content"])
+        self.assertIn("plan_verify",
+                      record["metadata"]["synthetic_sources"])
+        self.assertFalse(record["metadata"]["context_compacted"])
 
 
 if __name__ == "__main__":

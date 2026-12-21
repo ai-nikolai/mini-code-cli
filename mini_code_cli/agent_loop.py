@@ -737,9 +737,12 @@ def maybe_compact(messages, server_url, model, api_key, llm_timeout, token_stats
                 sources.extend(["preserved"] * len(preserve or ()))
                 if use_summary:
                     sources.append("compaction_summary")
-                else:
-                    sources.append("compaction_checkpoint")
-                if strategy == compaction_mod.PREDICT_FILES:
+                if not use_summary:
+                    # No-summary rollovers carry their deterministic checkpoint
+                    # in ``extra`` (see the fallback above), so it must not be
+                    # counted twice ahead of ``extra``.
+                    extra_source = "compaction_checkpoint"
+                elif strategy == compaction_mod.PREDICT_FILES:
                     extra_source = "compaction_predicted_files"
                 elif strategy == compaction_mod.PREDICT_MESSAGES:
                     extra_source = "compaction_predicted_messages"
@@ -1479,8 +1482,9 @@ class AgentSession:
         # Continuous memory exposes read-only retrieval tools whenever the
         # ``continuous_memory`` compaction strategy is selected. Registering
         # them from turn 0 keeps the tool-schema prefix stable across rollovers.
-        if getattr(args, "compaction_strategy",
-                   compaction_mod.DEFAULT_COMPACTION_STRATEGY) == \
+        if getattr(self, "compaction_strategy",
+                   getattr(args, "compaction_strategy",
+                           compaction_mod.DEFAULT_COMPACTION_STRATEGY)) == \
                 compaction_mod.CONTINUOUS_MEMORY:
             memory_functions = continuous_memory_mod.memory_functions(
                 self._memory_tool_store)
@@ -2829,6 +2833,42 @@ class AgentSession:
             return 0
         return max(0, raw)
 
+    def _run_evidence_command(self, command, cwd, timeout, shell=False):
+        """Run one evidence command in its own process group, cancellably.
+
+        ``--verify-command`` runs arbitrary user-supplied shell commands, so a
+        timeout or protocol cancel must kill the whole shell pipeline rather
+        than leaking children.  Polling ``console.is_cancelled`` also makes
+        cancellation immediate instead of waiting for the protocol's SIGINT
+        fallback.
+        """
+        process = subprocess.Popen(
+            command, shell=shell, cwd=cwd,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, start_new_session=True)
+        cancel_check = getattr(self.console, "is_cancelled", None)
+        deadline = time.monotonic() + max(float(timeout), 0.1)
+        try:
+            while True:
+                if callable(cancel_check) and cancel_check():
+                    raise utils.LLMCancelled()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                try:
+                    stdout, stderr = process.communicate(
+                        timeout=min(0.1, remaining))
+                    return process.returncode, stdout or "", stderr or ""
+                except subprocess.TimeoutExpired:
+                    continue
+        except BaseException:
+            tools._terminate_process_tree(process)
+            try:
+                process.communicate(timeout=1)
+            except Exception:
+                pass
+            raise
+
     def _verification_evidence(self):
         """Collect tool-grounded evidence for the completion verifier.
 
@@ -2836,6 +2876,13 @@ class AgentSession:
         adds the most recent tool outputs, a read-only git snapshot (when
         available) and the exit/output of any explicit --verify-command.
         Returns ``(evidence_text, failed_commands)``.
+
+        Note: this evidence is included in verifier prompts, which are logged
+        to the session event log like every other model request.  The event
+        log applies best-effort redaction (active API key, secret-looking env
+        values, bearer tokens, URL credentials) but arbitrary command output
+        can still contain sensitive data; avoid printing secrets from
+        ``--verify-command`` if session logs may be exported or shared.
         """
         commands = getattr(self.args, "verify_command", None) or []
         grounded = bool(getattr(self.args, "grounded_verify", False)) or bool(commands)
@@ -2856,13 +2903,12 @@ class AgentSession:
                     ("git status --short", ["git", "status", "--short"]),
                     ("git diff --stat", ["git", "diff", "--stat"])):
                 try:
-                    result = subprocess.run(
-                        argv, cwd=allowed, capture_output=True, text=True,
-                        timeout=10)
+                    returncode, stdout, _stderr = self._run_evidence_command(
+                        argv, cwd=allowed, timeout=10)
                 except Exception:
                     continue
-                output = (result.stdout or "").strip()
-                if result.returncode == 0 and output:
+                output = (stdout or "").strip()
+                if returncode == 0 and output:
                     parts.append(label + ":\n"
                                  + prompt_cut.clip_text(output, 2000))
         failed = []
@@ -2870,18 +2916,19 @@ class AgentSession:
             timeout = min(int(getattr(self.args, "tool_timeout", 120) or 120),
                           300)
             try:
-                result = subprocess.run(
-                    command, shell=True, cwd=allowed or ".",
-                    capture_output=True, text=True, timeout=timeout)
+                returncode, stdout, stderr = self._run_evidence_command(
+                    command, cwd=allowed or ".", timeout=timeout, shell=True)
                 output = "\n".join(
-                    piece for piece in (result.stdout or "", result.stderr or "")
+                    piece for piece in (stdout or "", stderr or "")
                     if piece.strip()).strip()
                 parts.append(
                     "verification command: %s\nexit code: %d\n%s"
-                    % (command, result.returncode,
+                    % (command, returncode,
                        prompt_cut.clip_text(output, 4000)))
-                if result.returncode != 0:
+                if returncode != 0:
                     failed.append(command)
+            except utils.LLMCancelled:
+                raise
             except subprocess.TimeoutExpired:
                 parts.append("verification command: %s\nTIMED OUT after %ss"
                              % (command, timeout))
@@ -2987,11 +3034,11 @@ class AgentSession:
             self.plan_manager.write_plan_summary(summary)
             self.console.note(
                 "Verification command failed; plan marked unfinished.", "warn")
-            self.messages.append({
+            self._append_message({
                 "role": "user",
                 "content": "Plan completion summary (from CURRENT_PLAN.md):\n%s"
                 % summary.strip(),
-            })
+            }, "plan_review")
             return True
         plan_prompt_text = prompts.plan_review_prompt(
             self.messages, self.plan_manager.goal or "",
@@ -5154,7 +5201,8 @@ class AgentSession:
                 nudge = TRUNCATED_RETRY_NUDGES[
                     min(self._truncated_retries - 1,
                         len(TRUNCATED_RETRY_NUDGES) - 1)]
-                self.messages.append({"role": "user", "content": nudge})
+                self._append_message(
+                    {"role": "user", "content": nudge}, "nudge")
                 self._memory_sync()
                 return True
             self.console.note("Warning: no response was given by the LLM.", "error")

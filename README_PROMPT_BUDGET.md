@@ -118,6 +118,16 @@ verifier and forces the plan to be marked unfinished**, without an LLM call.
 The verifier prompt now says to treat `TOOL EVIDENCE` as ground truth and not
 to award `DONE` from the assistant's claim alone.
 
+**Privacy note:** verifier requests are logged to the session event log like
+other model requests, so collected tool outputs, git status/diff, and
+`--verify-command` stdout/stderr can appear in `event_blobs`/`events.jsonl`.
+The event log redacts the active API key, secret-looking environment values,
+bearer tokens and URL credentials before writing, but arbitrary command output
+can still contain sensitive data. Avoid printing secrets from
+`--verify-command` if session logs may be exported or shared. Verification
+commands run in their own process group and are terminated on timeout or
+protocol cancellation.
+
 ## Features considered for a later pass
 
 - **Sharing the main prompt prefix with meta-calls**: plan/review/verify calls

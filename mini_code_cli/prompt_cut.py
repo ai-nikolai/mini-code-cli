@@ -87,6 +87,10 @@ def _is_loop_text(message):
             or text.startswith("The current goal / latest user instruction")
             or text.startswith("Plan completion summary")
             or text.startswith("Plan verification (")
+            or text.startswith("Here is a summary of our earlier conversation")
+            or text.startswith("CONTINUOUS MEMORY CHECKPOINT")
+            or text.startswith("Image read from the task")
+            or text.startswith("This is a continuation nudge")
             or text.startswith("Current plan")
             or text.startswith("Current goal"))
 
