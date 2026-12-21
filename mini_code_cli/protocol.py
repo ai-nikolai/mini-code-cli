@@ -136,6 +136,10 @@ class ProtocolConsole(ui.Console):
         self._counter = 0
         self._command_handler = None
         self._always_allow_handler = None
+        self._pause_handler = None
+        self._pause_requested = threading.Event()
+        self._pause_active = threading.Event()
+        self._deferred_messages = []
         self._parent_console = None
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
@@ -162,6 +166,43 @@ class ProtocolConsole(ui.Console):
 
     def set_always_allow_handler(self, handler):
         self._always_allow_handler = handler
+
+    def set_pause_handler(self, handler):
+        self._pause_handler = handler
+
+    def is_paused(self):
+        return self._pause_active.is_set()
+
+    def clear_pause_request(self):
+        self._pause_requested.clear()
+
+    def clear_paused(self):
+        self._pause_active.clear()
+
+    def next_paused_message(self):
+        return self._inbox.get()
+
+    def defer_message(self, message):
+        self._deferred_messages.append(message)
+
+    def restore_deferred(self):
+        for message in self._deferred_messages:
+            self._inbox.put(message)
+        self._deferred_messages = []
+
+    def pause_point(self):
+        """Pause the current turn at a safe boundary if a pause was requested."""
+        if not self._pause_requested.is_set() or self._closed:
+            return
+        self._pause_requested.clear()
+        handler = self._pause_handler
+        if handler is None or not self.is_busy():
+            return
+        self._pause_active.set()
+        try:
+            handler()
+        finally:
+            self._pause_active.clear()
 
     def set_busy(self, busy):
         with self._busy_lock:
@@ -205,15 +246,39 @@ class ProtocolConsole(ui.Console):
                     self.emit_event({"type": "pong", "id": message.get("id")})
                 elif mtype == "cancel":
                     self._cancel(message)
-                elif (mtype == "command"
-                      and str(message.get("command") or "")
-                      in IMMEDIATE_READ_COMMANDS
-                      and self.is_busy()
-                      and self._command_handler is not None):
-                    threading.Thread(
-                        target=self._run_immediate_command,
-                        args=(self._command_handler, message),
-                        daemon=True).start()
+                elif mtype == "command":
+                    command = str(message.get("command") or "")
+                    cid = message.get("id")
+                    if command == "pause":
+                        if self.is_busy():
+                            if not self.is_paused():
+                                self._pause_requested.set()
+                            self.emit_event({
+                                "type": "result", "id": cid, "ok": True,
+                                "state": "paused" if self.is_paused() else "pausing",
+                            })
+                        else:
+                            self.emit_event({
+                                "type": "result", "id": cid, "ok": True,
+                                "state": "idle",
+                            })
+                    elif command == "resume":
+                        if self.is_paused():
+                            self._inbox.put(message)
+                        else:
+                            self.emit_event({
+                                "type": "result", "id": cid, "ok": True,
+                                "state": "running",
+                            })
+                    elif (command in IMMEDIATE_READ_COMMANDS
+                          and self.is_busy() and not self.is_paused()
+                          and self._command_handler is not None):
+                        threading.Thread(
+                            target=self._run_immediate_command,
+                            args=(self._command_handler, message),
+                            daemon=True).start()
+                    else:
+                        self._inbox.put(message)
                 else:
                     self._inbox.put(message)
         finally:
@@ -827,6 +892,7 @@ def _make_session(args, console):
             super().__init__(args, console=console, defer_model=True)
             console.set_command_handler(self._handle_protocol_command)
             console.set_always_allow_handler(self._protocol_always_allow)
+            console.set_pause_handler(self._paused_command_loop)
 
         def _protocol_always_allow(self, tool_name):
             """Session-scoped Always allow for one tool; no persisted sudo."""
@@ -953,6 +1019,7 @@ def _make_session(args, console):
                     "breakdown": breakdown,
                 },
                 "busy": self.console.is_busy(),
+                "paused": self.console.is_paused(),
             }
 
         def emit_state(self):
@@ -960,6 +1027,57 @@ def _make_session(args, console):
                                      "state": self.state_snapshot()})
 
         # -- protocol commands ---------------------------------------------
+
+        def _paused_command_loop(self):
+            """Receive and apply commands while the current turn is paused.
+
+            The agent main thread is blocked here at a safe boundary, so
+            mutating commands such as settings.set can run safely. Read-only
+            and mutating commands are handled in order until a resume command
+            arrives (or the turn is cancelled).
+            """
+            self.console.emit_event({
+                "type": "paused", "state": self.state_snapshot()})
+            deferred = []
+            try:
+                while True:
+                    try:
+                        message = self.console.next_paused_message()
+                    except KeyboardInterrupt:
+                        raise TurnCancelled()
+                    mtype = message.get("type")
+                    if mtype == "eof":
+                        raise TurnCancelled()
+                    if mtype == "command":
+                        command = str(message.get("command") or "")
+                        cid = message.get("id")
+                        if command == "resume":
+                            self.console.clear_paused()
+                            self.console.emit_event(
+                                {"type": "result", "id": cid, "ok": True})
+                            self.emit_state()
+                            self.console.emit_event({
+                                "type": "resumed",
+                                "state": self.state_snapshot(),
+                            })
+                            return
+                        if command == "pause":
+                            self.console.emit_event({
+                                "type": "result", "id": cid, "ok": True,
+                                "state": "paused"})
+                            continue
+                        keep = self._handle_protocol_command(message)
+                        if keep is False:
+                            raise TurnCancelled()
+                        continue
+                    if mtype in ("prompt", "user_input"):
+                        deferred.append(message)
+                        continue
+                    deferred.append(message)
+            finally:
+                for message in deferred:
+                    self.console.defer_message(message)
+                self.console.restore_deferred()
 
         def _handle_protocol_command(self, message):
             cid = message.get("id")
@@ -1207,6 +1325,7 @@ def _make_session(args, console):
             except SystemExit as exc:
                 system_exit = exc
             finally:
+                console.clear_pause_request()
                 console.set_busy(False)
                 self._runtime_pending_prompt = None
                 try:
