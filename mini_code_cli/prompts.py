@@ -446,10 +446,17 @@ def plan_review_prompt(messages, goal, strict=False, evidence="", max_tokens=Non
         conversation = "\n".join(
             [f"{msg.get('role', '?')}: {media.content_text(msg.get('content'))}" for msg in messages])
     strict_rules = f"\n{_strict_verification_rules()}\n" if strict else ""
-    evidence_block = (
-        "\nTOOL EVIDENCE (ground truth; prefer this over the assistant's claims):\n"
-        + (str(evidence).strip() or "(no tool evidence collected)")
-        + "\n")
+    evidence_text = str(evidence or "").strip()
+    evidence_rule = ""
+    evidence_block = ""
+    if evidence_text:
+        evidence_rule = (
+            "Use TOOL EVIDENCE as ground truth. If the evidence shows a failed "
+            "test or missing artefact, or the only support for completion is "
+            "the assistant's own claim, mark the plan unfinished.\n")
+        evidence_block = (
+            "\nTOOL EVIDENCE (ground truth; prefer this over the assistant's claims):\n"
+            + evidence_text + "\n")
     prompt = f"""
 You are reviewing the current plan now that you have (apparently) finished
 acting. Using the full conversation so far, decide which tasks of the plan are
@@ -465,10 +472,7 @@ else:
   list of the tasks still outstanding.
 
 Do not take any action yourself -- only report the plan state.
-Use TOOL EVIDENCE as ground truth. If the evidence shows a failed test or
-missing artefact, or the only support for completion is the assistant's own
-claim, mark the plan unfinished.
-Be concise in your analysis.
+{evidence_rule}Be concise in your analysis.
 
 Current goal:
 {goal}
@@ -506,10 +510,18 @@ def plan_verify_prompt(messages, goal, strict=False, plan_document="", evidence=
         conversation = "\n".join(
             [f"{msg.get('role', '?')}: {media.content_text(msg.get('content'))}" for msg in messages])
     strict_rules = f"\n{_strict_verification_rules()}\n" if strict else ""
-    evidence_block = (
-        "\nTOOL EVIDENCE (ground truth; prefer this over the assistant's claims):\n"
-        + (str(evidence).strip() or "(no tool evidence collected)")
-        + "\n")
+    evidence_text = str(evidence or "").strip()
+    evidence_rule = ""
+    evidence_block = ""
+    if evidence_text:
+        evidence_rule = (
+            "- Treat TOOL EVIDENCE as ground truth. Do not award DONE on the "
+            "assistant's claim alone. If a verification command failed, a "
+            "required artefact is missing, or a required check was never run, "
+            "use STATUS: INCOMPLETE.\n")
+        evidence_block = (
+            "\nTOOL EVIDENCE (ground truth; prefer this over the assistant's claims):\n"
+            + evidence_text + "\n")
     plan_block = ""
     if str(plan_document or "").strip():
         plan_block = (
@@ -526,10 +538,7 @@ Rules:
 - INCOMPLETE when required work is missing, failed, unverified, or the goal is
   not fully met yet.
 - IN PROGRESS when work is actively underway and the goal is not finished.
-- Treat TOOL EVIDENCE as ground truth. Do not award DONE on the assistant's
-  claim alone. If a verification command failed, a required artefact is
-  missing, or a required check was never run, use STATUS: INCOMPLETE.
-- Do not call tools and do not take any action. Only report the verdict.
+{evidence_rule}- Do not call tools and do not take any action. Only report the verdict.
 - Put your short reasoning first, then end with exactly one final line in one
   of these three forms (the final line must contain the verdict and nothing
   else):

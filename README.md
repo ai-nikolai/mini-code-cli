@@ -371,6 +371,7 @@ Everything beyond this README lives in [`docs/`](docs/):
 | [**docs/TRAINING.md**](docs/TRAINING.md) | session event log (`events.jsonl`) and clean fine-tuning JSONL export (`--export-training`, `mini_code_cli.training`) including compaction handling |
 | [**docs/PROTOCOL.md**](docs/PROTOCOL.md) | headless NDJSON protocol mode (`--protocol`) and external tool providers (`--tools-dir`) |
 | [**docs/SETTINGS.md**](docs/SETTINGS.md) | session settings schema, help text, choices, `settings.json` helpers and presets |
+| [**README_PROMPT_BUDGET.md**](README_PROMPT_BUDGET.md) | per-request prompt cutting, bounded verification prompts and tool-grounded completion checks |
 | [**docs/PROVIDERS.md**](docs/PROVIDERS.md) | named global model providers (`providers.json`, `--provider`, protocol `providers.*` commands) |
 
 This README stays the user-facing entry point (install, CLI flags, tools, sub-agents,

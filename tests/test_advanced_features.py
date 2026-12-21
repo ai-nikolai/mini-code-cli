@@ -370,6 +370,31 @@ class ContinuousMemoryTest(_AdvancedCase):
         restored._persist()
         self.assertEqual(self._log(restored).count(), before)
 
+    def test_restore_logs_messages_added_after_restore(self):
+        session = self.new_session(compaction_strategy="continuous_memory")
+        session.messages.append({"role": "user",
+                                 "content": "before restore token"})
+        session._persist()
+        log = self._log(session)
+        before = log.count()
+
+        args = make_args(self.workdir, self.cache_dir)
+        args.compaction_strategy = "continuous_memory"
+        restored = AgentSession(args, console=self.console())
+        self.assertTrue(restored.restore_previous_session(session.session_dir))
+        restored.messages.append({"role": "user",
+                                  "content": "after restore token"})
+        stub = StubLLM([("done after restore", [], USAGE)])
+        with mock.patch.object(utils, "call_openai_server", new=stub):
+            restored._step()
+        refreshed = self._log(restored)
+        self.assertGreaterEqual(refreshed.count(), before + 2)
+        entries = [entry.get("message", {}).get("content")
+                   for entry in refreshed.entries]
+        self.assertIn("after restore token", entries)
+        self.assertIn("done after restore", entries)
+        self.assertEqual(entries.count("before restore token"), 1)
+
     def test_prompt_cut_does_not_shrink_the_continuous_memory_log(self):
         session = self.new_session(
             compaction_strategy="continuous_memory", prompt_cut_tokens=200,
@@ -1127,6 +1152,16 @@ class GroundedVerificationTest(_AdvancedCase):
         self.assertIn("do X", text)
         self.assertIn("recent message", text)
         self.assertLess(len(text), 30_000)
+
+    def test_prompts_unchanged_without_evidence(self):
+        messages = [{"role": "user", "content": "do X"},
+                    {"role": "assistant", "content": "done"}]
+        review = prompts.plan_review_prompt(messages, "do X")
+        verify = prompts.plan_verify_prompt(messages, "do X")
+        self.assertNotIn("TOOL EVIDENCE", review)
+        self.assertNotIn("TOOL EVIDENCE", verify)
+        self.assertNotIn("ground truth", review)
+        self.assertNotIn("ground truth", verify)
 
     def test_volatile_evidence_follows_the_append_only_conversation(self):
         messages = [{"role": "user", "content": "do X"},

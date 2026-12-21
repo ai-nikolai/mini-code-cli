@@ -1324,6 +1324,10 @@ class AgentSession:
                                  self.unique_id, self.history_index)
                 except Exception:
                     pass
+            # Baseline the continuous-memory log while the transcript still
+            # matches the restored history, so the first new message after a
+            # restore is logged instead of skipped by a lazy baseline.
+            self._memory_sync()
             # A restored transcript may already contain an --agent-md user turn,
             # but the *content* is not stored anywhere else: reload the file (if
             # it is still configured) so a later compaction can re-inject it
@@ -1380,6 +1384,8 @@ class AgentSession:
         self.last_prompt_message_count = 0
         self._persistent_messages = []
         self._prompt_cut_state = {}
+        self._memory_log = None
+        self._memory_cursor = 0
         self.restored_session = False
         self.event_log = None
         self._event_log_ready = False
@@ -2885,6 +2891,8 @@ class AgentSession:
         ``--verify-command`` if session logs may be exported or shared.
         """
         commands = getattr(self.args, "verify_command", None) or []
+        if isinstance(commands, str):
+            commands = [commands] if commands.strip() else []
         grounded = bool(getattr(self.args, "grounded_verify", False)) or bool(commands)
         if not grounded:
             return "", []

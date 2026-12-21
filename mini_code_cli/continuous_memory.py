@@ -185,6 +185,10 @@ class MemoryLog:
             os.makedirs(directory, exist_ok=True)
         with open(self.path, "a", encoding="utf-8") as handle:
             handle.write(line)
+        try:
+            os.chmod(self.path, 0o600)
+        except OSError:
+            pass
         self._entries.append(entry)
         self._next_id = entry_id + 1
         return entry

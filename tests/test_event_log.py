@@ -565,8 +565,9 @@ class SessionEventLogTest(unittest.TestCase):
         prompt_text = messages[0]["content"]
         self.assertIn("evidence-marker", prompt_text)
         self.assertNotIn(secret, prompt_text)
-        raw = open(os.path.join(session.session_dir, "events.jsonl"),
-                   encoding="utf-8").read()
+        with open(os.path.join(session.session_dir, "events.jsonl"),
+                  encoding="utf-8") as handle:
+            raw = handle.read()
         self.assertNotIn(secret, raw)
 
     def test_export_exact_classifies_clipped_synthetic_messages(self):
