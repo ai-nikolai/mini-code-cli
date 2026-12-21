@@ -394,6 +394,43 @@ class ProtocolModeTest(unittest.TestCase):
             proc.close()
             llm.close()
 
+    def test_read_only_commands_respond_while_turn_is_busy(self):
+        release = threading.Event()
+        started = threading.Event()
+
+        def slow(handler, payload):
+            started.set()
+            release.wait(10)
+            handler._stream({"text": "slow done"})
+
+        llm = _MockLLM([slow])
+        proc = ProtocolProcess(llm.url, self.tmp)
+        try:
+            proc.read_until(lambda e: e.get("type") == "ready")
+            proc.send({"type": "prompt", "id": "u1",
+                       "text": "slow prompt"})
+            proc.read_until(lambda e: e.get("type") == "turn.start")
+            self.assertTrue(started.wait(5))
+            proc.send({"type": "command", "id": "s1",
+                       "command": "settings.list"})
+            result = proc.read_until(
+                lambda e: e.get("type") == "result"
+                and e.get("id") == "s1", timeout=3.0)[-1]
+            self.assertTrue(result["ok"])
+            names = {row["name"] for row in result["settings"]}
+            self.assertIn("display-mode", names)
+            proc.send({"type": "command", "id": "st1",
+                       "command": "state"})
+            state_result = proc.read_until(
+                lambda e: e.get("type") == "result"
+                and e.get("id") == "st1", timeout=3.0)[-1]
+            self.assertTrue(state_result["ok"])
+            self.assertTrue(state_result["state"]["busy"])
+        finally:
+            release.set()
+            proc.close()
+            llm.close()
+
     def test_strict_permission_responses(self):
         target = os.path.join(self.tmp, "denied.txt")
         llm = _MockLLM([

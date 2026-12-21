@@ -66,6 +66,23 @@ from .config import DEFAULT_CACHE_LOCATION
 
 PROTOCOL_VERSION = 1
 
+#: Read-only protocol commands that can be answered immediately even while an
+#: agent turn is running. Mutating commands stay queued for the main loop so
+#: they never change session state mid-turn.
+IMMEDIATE_READ_COMMANDS = frozenset({
+    "state",
+    "transcript.get",
+    "settings.list",
+    "sessions.list",
+    "plan.get",
+    "todo.get",
+    "background.list",
+    "context.get",
+    "history.list",
+    "expand",
+    "providers.list",
+})
+
 
 class TurnCancelled(Exception):
     """Raised on the session thread when the client cancels the current turn."""
@@ -188,10 +205,28 @@ class ProtocolConsole(ui.Console):
                     self.emit_event({"type": "pong", "id": message.get("id")})
                 elif mtype == "cancel":
                     self._cancel(message)
+                elif (mtype == "command"
+                      and str(message.get("command") or "")
+                      in IMMEDIATE_READ_COMMANDS
+                      and self.is_busy()
+                      and self._command_handler is not None):
+                    threading.Thread(
+                        target=self._run_immediate_command,
+                        args=(self._command_handler, message),
+                        daemon=True).start()
                 else:
                     self._inbox.put(message)
         finally:
             self._handle_disconnect()
+
+    def _run_immediate_command(self, handler, message):
+        try:
+            handler(message)
+        except Exception as exc:  # noqa: BLE001 - report as a command error
+            self.emit_event({
+                "type": "result", "id": message.get("id"), "ok": False,
+                "error": str(exc),
+            })
 
     def _resolve(self, message):
         rid = message.get("id")
