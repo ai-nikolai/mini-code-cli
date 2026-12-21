@@ -2276,6 +2276,7 @@ class AgentSession:
                 user_input, self._pending_images)
             self._pending_images = []
         self._append_message(user_message, "user")
+        self.console.pause_point()
         self._text_only_nudges = 0
         verify_pending_action = False
         self._runtime_prompts_this_turn = 0
@@ -2730,6 +2731,7 @@ class AgentSession:
         label and, in ``open-plan`` mode, is not written into
         ``CURRENT_PLAN.md`` because that document belongs to the agent.
         """
+        self.console.pause_point()
         plan_prompt_text = prompts.plan_prompt(self.messages, current_instruction)
         plan_text = ""
         self._begin_activity("generating plan")
@@ -2807,6 +2809,7 @@ class AgentSession:
     def _review_plan_completion(self):
         """Once the work looks done, review the plan's completion.
         """
+        self.console.pause_point()
         plan_prompt_text = prompts.plan_review_prompt(
             self.messages, self.plan_manager.goal or "",
             strict=self.strict_verify)
@@ -2861,6 +2864,7 @@ class AgentSession:
         only re-queues the outstanding work when the verdict says it is not
         done, so a DONE turn ends without leaving an orphan user message.
         """
+        self.console.pause_point()
         prompt_text = prompts.plan_verify_prompt(
             self.messages, self.plan_manager.goal or "",
             strict=self.strict_verify,
@@ -4578,6 +4582,9 @@ class AgentSession:
         is not appended to the transcript (and not recorded). A step that does
         call tools is kept normally.
         """
+        # Safe boundary: a protocol client may pause the turn here so it can
+        # apply settings changes before the next model call.
+        self.console.pause_point()
         # Keep long sessions within the model's context window. Compaction
         # rolls the session over to a fresh history segment (history_index + 1)
         # and returns that bump so the recorder can stay flat across it.

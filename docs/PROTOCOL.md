@@ -47,6 +47,8 @@ Every message is a JSON object with a `type` field.
 | `prompt` | `id?`, `text` | Run a user turn. Text starting with `/` is handled as a slash command (`/help`, `/plan`, `/context`, `/history`, `/reset`, ...). |
 | `response` | `id`, `value` | Answer a pending `permission.request`, `choice.request` or `input.request`. Permission values are booleans or `allow` / `deny` / `always` (see below); choice values are the 1-based index (or option text); input values are strings. |
 | `cancel` | `id?` | Cancel the current turn / pending request without ending the session. |
+| `command` `pause` | `id?` | Request a cooperative pause at the next safe turn boundary. Read-only commands are answered immediately; mutating commands such as `settings.set` are handled in order while paused. |
+| `command` `resume` | `id?` | Resume a paused turn after settings/commands were applied. |
 | `command` | `id`, `command`, extra fields | Control command (see below). |
 | `ping` | `id?` | Liveness check; answered with `pong`. |
 
@@ -64,6 +66,7 @@ Every message is a JSON object with a `type` field.
 | `reset` | `turn` | Rewind to a recorded turn. |
 | `expand` | `index` | Most recent tool call detail event. |
 | `quit` | — | Graceful shutdown after persisting the session. |
+| `pause` / `resume` | — | Cooperative pause/resume of the active turn (see above). |
 | `ping` | — | `result` ok. |
 
 ## Server → client events
@@ -73,9 +76,10 @@ Each event has a `type`. Common events:
 | Event | Notes |
 | --- | --- |
 | `ready` | `protocol`, `version`, `session_id`, `restored`, `state`, `transcript`. |
-| `state` | Full snapshot: `session_id`, `session_dir`, `allowed_dir`, `model`, `server_url`, `display_mode`, feature flags, `plan`, `goal`, `todos`, `background_tasks`, `usage`, `segment_usage`, `context` (`fraction`, `projected_tokens`, `estimated_tokens`, `window`, `limit`, `breakdown` mapping categories to token estimates, with tool outputs split per tool and skill.md file contents in their own category), `busy`. |
+| `state` | Full snapshot: `session_id`, `session_dir`, `allowed_dir`, `model`, `server_url`, `display_mode`, feature flags, `plan`, `goal`, `todos`, `background_tasks`, `usage`, `segment_usage`, `context` (`fraction`, `projected_tokens`, `estimated_tokens`, `window`, `limit`, `breakdown` mapping categories to token estimates, with tool outputs split per tool and skill.md file contents in their own category), `busy`, `paused`. |
 | `user.message` | Echo of the accepted prompt. |
 | `turn.start` / `turn.end` | Lifecycle of one user turn; `turn.end.cancelled` is true after a cancel. |
+| `paused` / `resumed` | The active turn is paused at a safe boundary (`state` included) / resumed after settings changes. |
 | `assistant.delta` / `reasoning.delta` | Streamed model output chunks (OpenAI streaming is used when the server supports it). |
 | `assistant.message` | Final assistant text for a step. |
 | `tool.start` / `tool.end` | Structured tool call events: `call_id`, `name`, `params`, and on end `result`, `ok`, `cancelled`, `duration`. |

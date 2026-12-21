@@ -431,6 +431,66 @@ class ProtocolModeTest(unittest.TestCase):
             proc.close()
             llm.close()
 
+    def test_pause_applies_settings_and_resumes_turn(self):
+        target = os.path.join(self.tmp, "data.txt")
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write("hello\n")
+        llm = _MockLLM([
+            {"kind": "tool_call", "call_id": "c1", "name": "read_file",
+             "arguments": json.dumps({"file_path": target})},
+            {"text": "after resume"},
+        ])
+        proc = ProtocolProcess(llm.url, self.tmp,
+                               extra_args=["--auto-mode"])
+        try:
+            proc.read_until(lambda e: e.get("type") == "ready")
+            proc.send({"type": "prompt", "id": "u1",
+                       "text": "read the file"})
+            proc.read_until(lambda e: e.get("type") == "turn.start")
+            proc.send({"type": "command", "id": "pz",
+                       "command": "pause"})
+            pause_result = proc.read_until(
+                lambda e: e.get("type") == "result"
+                and e.get("id") == "pz", timeout=5.0)[-1]
+            self.assertTrue(pause_result["ok"])
+            paused = proc.read_until(
+                lambda e: e.get("type") == "paused", timeout=8.0)[-1]
+            self.assertTrue(paused["state"]["paused"])
+            proc.send({"type": "command", "id": "s1",
+                       "command": "settings.list"})
+            listed = proc.read_until(
+                lambda e: e.get("type") == "result"
+                and e.get("id") == "s1", timeout=3.0)[-1]
+            self.assertTrue(listed["ok"])
+            proc.send({"type": "command", "id": "s2",
+                       "command": "settings.set",
+                       "changes": {"display-mode": "collapsed"}})
+            saved = proc.read_until(
+                lambda e: e.get("type") == "result"
+                and e.get("id") == "s2", timeout=3.0)[-1]
+            self.assertTrue(saved["ok"])
+            self.assertTrue(any(
+                e.get("type") == "state"
+                and e.get("state", {}).get("display_mode") == "collapsed"
+                for e in proc.events))
+            proc.send({"type": "command", "id": "r1",
+                       "command": "resume"})
+            resumed = proc.read_until(
+                lambda e: e.get("type") == "result"
+                and e.get("id") == "r1", timeout=5.0)[-1]
+            self.assertTrue(resumed["ok"])
+            proc.read_until(lambda e: e.get("type") == "resumed", timeout=3.0)
+            proc.read_until(lambda e: e.get("type") == "turn.end",
+                            timeout=8.0)
+            self.assertTrue(any(
+                e.get("type") == "state"
+                and e.get("state", {}).get("display_mode") == "collapsed"
+                and not e.get("state", {}).get("paused", False)
+                for e in proc.events))
+        finally:
+            proc.close()
+            llm.close()
+
     def test_strict_permission_responses(self):
         target = os.path.join(self.tmp, "denied.txt")
         llm = _MockLLM([

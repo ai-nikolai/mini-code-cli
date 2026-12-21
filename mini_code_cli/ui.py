@@ -335,6 +335,10 @@ class Console:
         if self._can_clear_cursor() and self._transient_lines > 0:
             self._delete_transient_block()
 
+    def pause_point(self):
+        """Hook called at safe turn boundaries; protocol consoles may pause here."""
+        return
+
     def _render_transient_block(self, text=""):
         """Render *text* into the live region, replacing the current block in
         place. Assumes the cursor already sits just below an existing block (or
