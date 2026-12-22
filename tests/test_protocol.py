@@ -267,6 +267,37 @@ class ProtocolModeTest(unittest.TestCase):
             proc.close()
             llm.close()
 
+    def test_state_lists_available_skills_when_enabled(self):
+        skill_dir = os.path.join(self.tmp, ".mini", "demo")
+        os.makedirs(skill_dir)
+        with open(os.path.join(skill_dir, "skill.md"), "w",
+                  encoding="utf-8") as handle:
+            handle.write("# Demo Skill\n\nSummary: Does demo things.\n")
+        with open(os.path.join(skill_dir, "helper.py"), "w",
+                  encoding="utf-8") as handle:
+            handle.write("print('ok')\n")
+        llm = _MockLLM([{"text": "ok"}])
+        proc = ProtocolProcess(llm.url, self.tmp,
+                               extra_args=["--skills", "--auto-mode"])
+        try:
+            ready = proc.read_until(lambda e: e.get("type") == "ready")[-1]
+            self.assertTrue(ready["state"]["skills_enabled"])
+            self.assertEqual(ready["state"]["skills"], [{
+                "name": "demo",
+                "title": "Demo Skill",
+                "description": "Does demo things.",
+                "scripts": ["helper"],
+            }])
+            proc.send({"type": "command", "id": "sk",
+                       "command": "state"})
+            result = proc.read_until(
+                lambda e: e.get("type") == "result"
+                and e.get("id") == "sk")[-1]
+            self.assertEqual(result["state"]["skills"][0]["name"], "demo")
+        finally:
+            proc.close()
+            llm.close()
+
     def test_permission_request_allow_tool_events_and_external_tool(self):
         target = os.path.join(self.tmp, "created.txt")
         tools_dir = os.path.join(self.tmp, "tools")

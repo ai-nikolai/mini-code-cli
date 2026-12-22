@@ -1003,6 +1003,7 @@ def _make_session(args, console):
                 "subagents_enabled": bool(
                     getattr(self, "enable_subagents", False)),
                 "skills_enabled": bool(getattr(self, "enable_skills", False)),
+                "skills": self._skills_snapshot(),
                 "background_enabled": bool(
                     getattr(self, "enable_background", False)),
                 "dynamic_todo_tracking": bool(
