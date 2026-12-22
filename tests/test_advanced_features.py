@@ -14,7 +14,7 @@ import sys
 import unittest
 from unittest import mock
 
-from mini_code_cli import (agent_files, agent_loop, compaction,
+from mini_code_cli import (agent_files, agent_loop, compaction, config,
                            continuous_memory, media, planning, prompt_cut,
                            prompts, tokens, ui, utils)
 from mini_code_cli.agent_loop import AgentSession, maybe_compact
@@ -81,6 +81,47 @@ class DanglingToolCallTest(unittest.TestCase):
         ]
         self.assertTrue(session._repair_dangling_tool_calls(messages))
         self.assertEqual([m["role"] for m in messages], ["user", "assistant"])
+
+
+class TimeoutOfferTest(_AdvancedCase):
+    def test_timeout_steps_are_capped_at_600(self):
+        self.assertEqual(config.next_tool_timeout(30), 120)
+        self.assertEqual(config.next_tool_timeout(120), 300)
+        self.assertEqual(config.next_tool_timeout(300), 600)
+        self.assertIsNone(config.next_tool_timeout(600))
+        self.assertIsNone(config.next_tool_timeout(900))
+
+    def test_timeout_offer_increases_limit_and_retries_once(self):
+        session = self.new_session(enable_shell=True)
+        session.args.tool_timeout = 1
+        choose = mock.Mock(return_value=1)
+        session.console.choose = choose
+        session._run_one_tool_call(tool_call(
+            "c1", "run_shell_command", {"command": "sleep 2"}))
+        self.assertEqual(session.args.tool_timeout, 120)
+        self.assertEqual(session.settings.values["tool_timeout"], 120)
+        self.assertTrue(choose.called)
+        result = session.messages[-1]["content"]
+        self.assertNotIn("timed out", result)
+
+    def test_timeout_offer_declined_keeps_limit_and_cap_stops_prompting(self):
+        session = self.new_session(enable_shell=True)
+        session.args.tool_timeout = 120
+        choose = mock.Mock(return_value=2)
+        session.console.choose = choose
+        self.assertFalse(session._offer_timeout_increase(
+            "run_shell_command",
+            "Error: command timed out after 120 seconds: 'sleep'"))
+        self.assertEqual(session.args.tool_timeout, 120)
+        self.assertEqual(choose.call_count, 1)
+        choose.reset_mock()
+        session.args.tool_timeout = 600
+        self.assertFalse(session._offer_timeout_increase(
+            "run_shell_command",
+            "Error: command timed out after 600 seconds: 'sleep'"))
+        self.assertEqual(choose.call_count, 0)
+        self.assertFalse(session._offer_timeout_increase(
+            "read_file", "Error: timed out"))
 
 
 class SkillsListingTest(_AdvancedCase):

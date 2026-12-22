@@ -64,7 +64,7 @@ providers are managed globally. Display settings are the final group.
 
 | Setting | Label | Help | Choices |
 | --- | --- | --- | --- |
-| `tool-timeout` | Tool timeout (seconds) | Wall-clock limit for a single tool call. |  |
+| `tool-timeout` | Tool timeout (seconds) | Wall-clock limit for a single tool call. When a shell command times out, mini-code offers to raise this through 300s and 600s (capped at 600s). |  |
 | `llm-timeout` | LLM timeout (seconds) | HTTP timeout for model server requests (reasoning models can be slow). |  |
 
 ## Agent behaviour
