@@ -95,7 +95,15 @@ given a reference implementation.
 | `--runtime-strategy NAME` | `normal` | `normal`, `prompt-change` or `prompt-change-plan`: recover after 3 consecutive failures of the same call/tool |
 | `--scratchpad` | off | give the agent a free-form `.mini/SCRATCHPAD.md` (plus further scratch files) for thoughts, plans and learnings |
 | `--dynamic-todo-tracking` | off | give the agent a structured session-local todo list (`todo_write` / `todo_update` / `todo_list`), independent of plan mode and the scratchpad |
-| `--compaction-strategy NAME` | `summarise` | `summarise`, `predict-files` or `predict-messages` |
+| `--compaction-strategy NAME` | `summarise` | `summarise`, `predict-files`, `predict-messages` or `continuous_memory` |
+| `--prompt-cut-tokens N` | 0 (off) | per-request prompt budget in estimated tokens; clips tool outputs (and, at the budget, large messages) without mutating persisted history |
+| `--prompt-cut-mode MODE` | `stable` | `stable`: clip each message once and keep earlier prompts byte-identical for vLLM prefix-cache reuse; `sliding`: re-clip outputs as they age (more recent detail, more cache misses) |
+| `--prompt-cut-keep-tool-messages N` | 4 | how many recent tool outputs are kept at the recent cap (`sliding`) or spared first during a hard budget reset (`stable`) |
+| `--prompt-cut-old-tool-chars N` | 1200 | max characters kept from each tool output per request in `stable` mode, or from each older tool output in `sliding` mode |
+| `--prompt-cut-recent-tool-chars N` | 8000 | `sliding` mode only: max characters kept from each recent tool output |
+| `--verify-context-tokens N` | 0 (full) | transcript token budget embedded in plan/review/verify prompts |
+| `--grounded-verify` | off | include recent tool outputs and a read-only git status/diff snapshot as evidence in the completion verifier |
+| `--verify-command CMD` | — | run CMD in `--allowed-dir` before completion verification; a non-zero exit forces the plan to be marked unfinished. Repeatable |
 | `--llm-timeout S` | `500` | HTTP timeout for LLM requests |
 | `--tool-timeout S` | `120` | timeout for a single tool call |
 | `--max-context-tokens N` | derived | input-token budget before the history is compacted |
@@ -363,6 +371,7 @@ Everything beyond this README lives in [`docs/`](docs/):
 | [**docs/TRAINING.md**](docs/TRAINING.md) | session event log (`events.jsonl`) and clean fine-tuning JSONL export (`--export-training`, `mini_code_cli.training`) including compaction handling |
 | [**docs/PROTOCOL.md**](docs/PROTOCOL.md) | headless NDJSON protocol mode (`--protocol`) and external tool providers (`--tools-dir`) |
 | [**docs/SETTINGS.md**](docs/SETTINGS.md) | session settings schema, help text, choices, `settings.json` helpers and presets |
+| [**README_PROMPT_BUDGET.md**](README_PROMPT_BUDGET.md) | per-request prompt cutting, bounded verification prompts and tool-grounded completion checks |
 | [**docs/PROVIDERS.md**](docs/PROVIDERS.md) | named global model providers (`providers.json`, `--provider`, protocol `providers.*` commands) |
 
 This README stays the user-facing entry point (install, CLI flags, tools, sub-agents,
@@ -525,19 +534,29 @@ waiting on) is kept verbatim after the summary. So a compaction that fires just 
 instruction cannot swallow it — the model still answers what you asked, and the turn stays in
 the session file, in `/history` and in a later restore.
 
-`--compaction-strategy` chooses what else survives besides the summary:
+`--compaction-strategy` chooses how history is handled at the context budget:
 
-| Strategy | Messages after compaction |
+| Strategy | Messages after rollover |
 | --- | --- |
 | `summarise` (default) | `system`, `summary`, `plan`, `current turn` |
 | `predict-files` | `system`, `summary`, predicted read-only tool calls + results, `plan`, `current turn` |
 | `predict-messages` | `system`, `summary`, original messages the model names by index, `plan`, `current turn` |
+| `continuous_memory` | `system`, deterministic checkpoint, `plan`, `current turn` — **no summary call** |
 
 `predict-files` asks the model which files it needs to re-read and executes only the read-only
 tools (`read_file`, `grep`, `glob`) it predicts; `predict-messages` asks for a JSON array of
 0-based message indexes to keep verbatim. Both predictions are one extra tool-free (or
 read-only-tool) LLM call, are billed normally, and are capped so they cannot refill the context
 they just freed. A failed prediction degrades to the plain summary.
+
+`continuous_memory` does not summarise or discard history. Every message is appended in full
+(before prompt cutting clips the request copy) to the session's append-only
+`continuous_memory.jsonl` log. When the transcript reaches the context budget, older turns are
+paged out of the active prompt and replaced with a checkpoint; no summariser LLM call is made.
+The `memory_search`, `memory_read` and `memory_tail` tools are registered from the start of the
+session so the model can retrieve exact old decisions, commands, tool outputs and errors on
+demand. The log survives compaction and session restore, and `/reset` does not delete entries
+from it.
 
 Because a rollover leaves no trace in the transcript (the old turns really are gone), the
 console says in plain terms what happened — all of it without `--verbose`:

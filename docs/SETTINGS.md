@@ -37,7 +37,7 @@ providers are managed globally. Display settings are the final group.
 | Setting | Label | Help | Choices |
 | --- | --- | --- | --- |
 | `plan` | Plan mode | Keep CURRENT_GOAL.md and CURRENT_PLAN.md and run planning/verification steps. |  |
-| `plan-strategy` | Plan strategy | How plan mode authors, reviews and verifies plans. | `plan-verify-step` — Author a plan, review it, and always run one final step.; `plan-verify` — Author a plan, review it when work settles, and keep the final step only when it calls a tool.; `plan-verify2` — Author a plan, verify work with a machine-readable DONE/INCOMPLETE verdict, and skip the final step on DONE.; `open-plan` — The agent maintains its own plan document under the working directory; the loop does not author or review it. |
+| `plan-strategy` | Plan strategy | How plan mode authors, reviews and verifies plans. | `plan-verify-step` — Author a plan, review it, and always run one final step; `plan-verify` — Author a plan, review it when work settles, and keep the final step only when it calls a tool; `plan-verify2` — Author a plan, verify work with a machine-readable DONE/INCOMPLETE verdict, and skip the final step on DONE; `open-plan` — The agent maintains its own plan document under the working directory; the loop does not author or review it |
 | `strict-verify` | Strict verification | Use evidence-based verification prompts for planning/review stages; unproven requirements count as unfinished. |  |
 | `allow-nudge` | Allow continuation nudge | In plan mode, ask text-only replies to continue (or answer DONE) before reviewing the plan. |  |
 | `nudge-limit` | Nudge limit | Maximum continuation nudges per text-only stop. |  |
@@ -46,7 +46,7 @@ providers are managed globally. Display settings are the final group.
 
 | Setting | Label | Help | Choices |
 | --- | --- | --- | --- |
-| `compaction-strategy` | Compaction strategy | What survives when history is compacted at the context limit. | `summarise` — Summary only (default): replace older turns with an LLM-written summary.; `predict-files` — Summary plus re-reading the files the model predicts it still needs.; `predict-messages` — Summary plus the original messages the model predicts are worth keeping. |
+| `compaction-strategy` | Compaction strategy | What survives when history is compacted at the context limit. | `summarise` — Summary only (default): replace older turns with an LLM-written summary; `predict-files` — Summary plus re-reading the files the model predicts it still needs; `predict-messages` — Summary plus the original messages the model predicts are worth keeping; `continuous_memory` — No summary: page old turns to an append-only log and retrieve them with memory_search/memory_read/memory_tail |
 
 ## Tools & permissions
 
@@ -70,7 +70,7 @@ providers are managed globally. Display settings are the final group.
 
 | Setting | Label | Help | Choices |
 | --- | --- | --- | --- |
-| `runtime-strategy` | Recovery strategy | How the loop reacts when a tool call fails repeatedly. | `normal` — No automatic recovery prompts.; `prompt-change` — After 3 consecutive failures, prompt the model to rethink its approach.; `prompt-change-plan` — Same as prompt-change, and also start a fresh plan for the current goal. |
+| `runtime-strategy` | Recovery strategy | How the loop reacts when a tool call fails repeatedly. | `normal` — No automatic recovery prompts; `prompt-change` — After 3 consecutive failures, prompt the model to rethink its approach; `prompt-change-plan` — Same as prompt-change, and also start a fresh plan for the current goal |
 | `dynamic-todo-tracking` | Todo tracking | Expose todo_write / todo_update / todo_list backed by a session-local todo list. |  |
 | `auto-mode` | Auto mode | Keep calling the model through tool steps until no tool calls remain. |  |
 | `scratchpad` | Scratchpad | Give the agent .mini/SCRATCHPAD.md and permission to create scratch files. |  |
@@ -79,7 +79,7 @@ providers are managed globally. Display settings are the final group.
 
 | Setting | Label | Help | Choices |
 | --- | --- | --- | --- |
-| `display-mode` | Display mode | How much of the agent's working is shown. | `normal` — Show user/assistant turns plus compact tool summaries, warnings and errors.; `verbose` — Show full tool parameters/results, informational notes and token usage.; `collapsed` — Show one live workings line that overwrites itself as work proceeds, then only the text output. |
+| `display-mode` | Display mode | How much of the agent's working is shown. | `normal` — Show user/assistant turns plus compact tool summaries, warnings and errors; `verbose` — Show full tool parameters/results, informational notes and token usage; `collapsed` — Show one live workings line that overwrites itself as work proceeds, then only the text output |
 
 ## Immutable settings
 

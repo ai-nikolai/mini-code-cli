@@ -78,6 +78,8 @@ def _fallback_source(message):
             return "plan_verify"
         if text.startswith("Image read from the task"):
             return "image_note"
+        if text.startswith("CONTINUOUS MEMORY CHECKPOINT"):
+            return "compaction_checkpoint"
         if any(text.startswith(prefix) for prefix in _LEGACY_PREFIXES):
             return "loop_injected"
         return "user"
@@ -205,13 +207,19 @@ def export_exact(session_dir, *, include_aux=False, include_failed=False,
         synthetic = set()
         for digest in hashes:
             synthetic.update(by_hash.get(digest, ()))
+        # Prompt cutting sends clipped copies whose content hashes differ from
+        # the original message events, so exact-request provenance also falls
+        # back to the loop-prefix classifier for anything in this request.
+        for item in messages:
+            if isinstance(item, dict):
+                synthetic.add(_fallback_source(item))
         synthetic = sorted(source for source in synthetic
                            if source in SYNTHETIC_SOURCES
                            or source.startswith("compaction_"))
         segment = request.get("segment")
         context_compacted = bool(
             (isinstance(segment, int) and segment > 0)
-            or any(source == "compaction_summary" for source in synthetic))
+            or any(source.startswith("compaction_") for source in synthetic))
         if exclude_compacted and context_compacted:
             continue
         tools = (event_log.load_blob(session_dir, request["tools_sha256"])

@@ -14,8 +14,9 @@ import sys
 import unittest
 from unittest import mock
 
-from mini_code_cli import (agent_files, agent_loop, compaction, media, planning,
-                           prompts, ui, utils)
+from mini_code_cli import (agent_files, agent_loop, compaction,
+                           continuous_memory, media, planning, prompt_cut,
+                           prompts, tokens, ui, utils)
 from mini_code_cli.agent_loop import AgentSession, maybe_compact
 
 from test_e2e_agent_loop import (
@@ -116,7 +117,10 @@ class CompactionHelpersTest(unittest.TestCase):
         self.assertIn("summarise", choices)
         self.assertIn("predict-files", choices)
         self.assertIn("predict-messages", choices)
+        self.assertIn("continuous_memory", choices)
         self.assertEqual(compaction.DEFAULT_COMPACTION_STRATEGY, "summarise")
+        self.assertFalse(compaction.uses_summary("continuous_memory"))
+        self.assertTrue(compaction.uses_summary("summarise"))
 
     def test_parse_keep_indexes_accepts_json_and_bare_lists(self):
         self.assertEqual(compaction.parse_keep_indexes("[2, 5, 9]"), [2, 5, 9])
@@ -234,6 +238,24 @@ class MaybeCompactStrategyTest(unittest.TestCase):
                           "question 1", "answer 1"])
         self.assertEqual(out[-1]["content"], "current question")
 
+    def test_continuous_memory_skips_the_summariser_call(self):
+        messages = self._messages()
+        stats = _stats()
+        stub = StubLLM([])
+        with mock.patch.object(utils, "call_openai_server", new=stub):
+            out, did, index = maybe_compact(
+                messages, "http://localhost:1", "test-model", None, 30, stats,
+                token_limit=10, current_tokens=50,
+                console=ui.Console(stream=io.StringIO(), color=False, unicode=False),
+                strategy="continuous_memory")
+        self.assertTrue(did)
+        self.assertEqual(index, 1)
+        self.assertEqual(len(stub.calls), 0)
+        self.assertEqual(stats["llm_calls"], 0)
+        self.assertEqual(out[0]["content"], "SYSTEM")
+        self.assertIn("CONTINUOUS MEMORY CHECKPOINT", out[1]["content"])
+        self.assertEqual(out[-1]["content"], "current question")
+
     def test_a_failing_strategy_degrades_to_the_summary(self):
         messages = self._messages()
         stats = _stats()
@@ -249,6 +271,152 @@ class MaybeCompactStrategyTest(unittest.TestCase):
         self.assertTrue(did)
         # system + summary + the in-flight turn (the failed strategy adds none)
         self.assertEqual(len(out), 3)
+
+
+class ContinuousMemoryTest(_AdvancedCase):
+    def _log(self, session):
+        return continuous_memory.MemoryLog(os.path.join(
+            session.session_dir, continuous_memory.LOG_FILENAME))
+
+    def test_tools_and_prompt_are_registered_from_the_start(self):
+        session = self.new_session(compaction_strategy="continuous_memory")
+        for name in ("memory_search", "memory_read", "memory_tail"):
+            self.assertIn(name, session.tools_dict)
+            self.assertIn(name, [t["function"]["name"]
+                                 for t in session.llm_tools])
+        self.assertIn("CONTINUOUS MEMORY MODE",
+                      session.messages[0]["content"])
+        plain = self.new_session(compaction_strategy="summarise")
+        self.assertNotIn("memory_search", plain.tools_dict)
+        self.assertNotIn("CONTINUOUS MEMORY MODE",
+                         plain.messages[0]["content"])
+
+    def test_messages_are_logged_and_searchable_readable(self):
+        session = self.new_session(compaction_strategy="continuous_memory")
+        session.messages.append({"role": "user",
+                                 "content": "remember the alpha needle"})
+        stub = StubLLM([("answer mentions beta needle", [], USAGE)])
+        with mock.patch.object(utils, "call_openai_server", new=stub):
+            session._step()
+        log = self._log(session)
+        self.assertGreaterEqual(log.count(), 3)
+        search = session.tools_dict["memory_search"]["function"]
+        result = search("alpha needle")
+        self.assertIn("remember the alpha needle", result)
+        entry_id = int(result.split("#", 1)[1].split()[0])
+        read = session.tools_dict["memory_read"]["function"]
+        full = read(entry_id)
+        self.assertIn("remember the alpha needle", full)
+        self.assertIn("chars 0..", full)
+        # A character range continues rather than repeating the start.
+        paged = read(entry_id, offset=8, max_chars=8)
+        self.assertIn("the alpha", paged)
+        tail = session.tools_dict["memory_tail"]["function"](limit=2)
+        self.assertIn("answer mentions beta needle", tail)
+
+    def test_rollover_pages_without_an_llm_summary_call_and_keeps_full_log(self):
+        session = self.new_session(max_context_tokens=1,
+                                   compaction_strategy="continuous_memory")
+        huge = "old-output-" + ("X" * 4000)
+        session.messages = [
+            {"role": "system", "content": "S"},
+            {"role": "user", "content": "old question"},
+            {"role": "assistant", "content": "old answer"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "t1", "function": {
+                    "name": "run_shell_command", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "t1", "content": huge},
+            {"role": "user", "content": "current question"},
+        ]
+        stub = StubLLM([("Done now.", [], USAGE)])
+        with mock.patch.object(utils, "call_openai_server", new=stub):
+            session._step()
+        # No summariser request was made: the only LLM call is the real step.
+        self.assertEqual(len(stub.calls), 1)
+        self.assertEqual(session.total_usage["llm_calls"], 1)
+        self.assertEqual(session.history_index, 1)
+        self.assertEqual(session.messages[0]["content"], "S")
+        checkpoint = session.messages[1]["content"]
+        self.assertIn("CONTINUOUS MEMORY CHECKPOINT", checkpoint)
+        self.assertIn("Entries 1..", checkpoint)
+        self.assertEqual(session.messages[-2]["content"], "current question")
+        self.assertEqual(session.messages[-1]["content"], "Done now.")
+        # The old huge tool output is gone from the active prompt but intact in
+        # the append-only log and retrievable in full.
+        self.assertNotIn(huge, [m.get("content") for m in session.messages])
+        log = self._log(session)
+        self.assertIn(huge, [m.get("message", {}).get("content")
+                             for m in log.entries])
+        result = session.tools_dict["memory_search"]["function"]("old-output-")
+        self.assertIn("#", result)
+        entry_id = int(result.split("#", 1)[1].split()[0])
+        full = session.tools_dict["memory_read"]["function"](entry_id)
+        self.assertIn(huge, full)
+        # Rollover is recorded as a checkpoint turn, not a summary turn.
+        self.assertTrue(any("paged to continuous memory" in record.get("what", "")
+                            for record in session.summary))
+
+    def test_restore_keeps_the_existing_log_without_duplicate_entries(self):
+        session = self.new_session(compaction_strategy="continuous_memory")
+        session.messages.append({"role": "user",
+                                 "content": "persist this unique token"})
+        session._persist()
+        before = self._log(session).count()
+
+        args = make_args(self.workdir, self.cache_dir)
+        args.compaction_strategy = "continuous_memory"
+        restored = AgentSession(args, console=self.console())
+        self.assertTrue(restored.restore_previous_session(session.session_dir))
+        result = restored.tools_dict["memory_search"]["function"](
+            "persist this unique token")
+        self.assertIn("persist this unique token", result)
+        restored._persist()
+        self.assertEqual(self._log(restored).count(), before)
+
+    def test_restore_logs_messages_added_after_restore(self):
+        session = self.new_session(compaction_strategy="continuous_memory")
+        session.messages.append({"role": "user",
+                                 "content": "before restore token"})
+        session._persist()
+        log = self._log(session)
+        before = log.count()
+
+        args = make_args(self.workdir, self.cache_dir)
+        args.compaction_strategy = "continuous_memory"
+        restored = AgentSession(args, console=self.console())
+        self.assertTrue(restored.restore_previous_session(session.session_dir))
+        restored.messages.append({"role": "user",
+                                  "content": "after restore token"})
+        stub = StubLLM([("done after restore", [], USAGE)])
+        with mock.patch.object(utils, "call_openai_server", new=stub):
+            restored._step()
+        refreshed = self._log(restored)
+        self.assertGreaterEqual(refreshed.count(), before + 2)
+        entries = [entry.get("message", {}).get("content")
+                   for entry in refreshed.entries]
+        self.assertIn("after restore token", entries)
+        self.assertIn("done after restore", entries)
+        self.assertEqual(entries.count("before restore token"), 1)
+
+    def test_prompt_cut_does_not_shrink_the_continuous_memory_log(self):
+        session = self.new_session(
+            compaction_strategy="continuous_memory", prompt_cut_tokens=200,
+            prompt_cut_old_tool_chars=100, prompt_cut_mode="stable")
+        full = "F" * 4000
+        session.messages.extend([
+            {"role": "assistant", "content": "", "tool_calls": [
+                tool_call("c1", "read_file", {"file_path": "x"})]},
+            {"role": "tool", "tool_call_id": "c1", "content": full},
+        ])
+        stub = StubLLM([("done", [], USAGE)])
+        with mock.patch.object(utils, "call_openai_server", new=stub):
+            session._step()
+        sent_tool = next(m for m in stub.calls[0]
+                         if m.get("tool_call_id") == "c1")
+        self.assertLess(len(sent_tool["content"]), len(full))
+        log = self._log(session)
+        self.assertIn(full, [m.get("message", {}).get("content")
+                             for m in log.entries])
 
 
 class CompactionStrategyEndToEndTest(_AdvancedCase):
@@ -808,6 +976,225 @@ class RepairBeforeRequestTest(_AdvancedCase):
         self.assertIn("interrupted",
                       sent[assistant_index + 1]["content"])
         self.assertEqual(sent[assistant_index + 2]["content"], "continue")
+
+class PromptCutTest(_AdvancedCase):
+    def test_cut_messages_clips_old_tool_outputs_preserving_structure(self):
+        messages = [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "task"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "a", "function": {"name": "run_shell_command",
+                                        "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "a", "content": "OLD-" + "x" * 5000},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "b", "function": {"name": "run_shell_command",
+                                        "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "b", "content": "RECENT-" + "y" * 100},
+        ]
+        cut = prompt_cut.cut_messages_for_request(
+            messages, max_tokens=0, old_tool_chars=200,
+            keep_recent_tool_messages=1)
+        self.assertEqual(len(cut), len(messages))
+        self.assertEqual(cut[1]["content"], "task")
+        self.assertEqual(cut[3]["tool_call_id"], "a")
+        self.assertLess(len(cut[3]["content"]), 500)
+        self.assertIn("clipped", cut[3]["content"])
+        self.assertEqual(cut[5]["content"], messages[5]["content"])
+        # Persistent transcript is untouched.
+        self.assertEqual(messages[3]["content"], "OLD-" + "x" * 5000)
+
+    def test_step_sends_cut_copy_and_keeps_original_history(self):
+        session = self.new_session(start=True, prompt_cut_tokens=1500,
+                                   prompt_cut_old_tool_chars=200,
+                                   prompt_cut_keep_tool_messages=1)
+        session.messages.extend([
+            {"role": "user", "content": "task"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "a", "function": {"name": "run_shell_command",
+                                        "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "a", "content": "OLD-" + "x" * 6000},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "b", "function": {"name": "run_shell_command",
+                                        "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "b", "content": "recent output"},
+        ])
+        stub = StubLLM([("done", [], USAGE)])
+        with mock.patch.object(utils, "call_openai_server", new=stub):
+            session._step()
+        sent = stub.calls[0]
+        old_sent = next(m for m in sent if m.get("tool_call_id") == "a")
+        recent_sent = next(m for m in sent if m.get("tool_call_id") == "b")
+        self.assertLess(len(old_sent["content"]), 500)
+        self.assertEqual(recent_sent["content"], "recent output")
+        original = next(m for m in session.messages
+                        if m.get("tool_call_id") == "a")
+        self.assertEqual(len(original["content"]), 6004)
+
+    def _tool_exchange(self, call_id, content):
+        return [
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": call_id, "function": {"name": "run_shell_command",
+                                             "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": call_id, "content": content},
+        ]
+
+    def test_step_wires_stable_state_across_consecutive_requests(self):
+        session = self.new_session(start=True, prompt_cut_tokens=10000,
+                                   prompt_cut_old_tool_chars=200,
+                                   prompt_cut_mode="stable")
+        session.messages.extend(self._tool_exchange("a", "A" * 1000))
+        stub = StubLLM([("first", [], USAGE), ("second", [], USAGE)])
+        with mock.patch.object(utils, "call_openai_server", new=stub):
+            session._step()
+            session.messages.extend(self._tool_exchange("b", "B" * 1000))
+            session._step()
+        first_sent, second_sent = stub.calls[0], stub.calls[1]
+        old_first = next(m for m in first_sent if m.get("tool_call_id") == "a")
+        old_second = next(m for m in second_sent if m.get("tool_call_id") == "a")
+        self.assertEqual(old_first["content"], old_second["content"])
+        # The original persisted transcript still holds the full output.
+        original = next(m for m in session.messages
+                        if m.get("tool_call_id") == "a")
+        self.assertEqual(len(original["content"]), 1000)
+
+    def test_prompt_cut_does_not_undercount_transcript_for_compaction(self):
+        session = self.new_session(start=True, prompt_cut_tokens=200,
+                                   prompt_cut_old_tool_chars=100,
+                                   prompt_cut_mode="stable")
+        session.messages.extend(self._tool_exchange("a", "A" * 4000))
+        stub = StubLLM([("done", [], USAGE)])
+        with mock.patch.object(utils, "call_openai_server", new=stub):
+            session._step()
+        # The stub reports a tiny prompt token count; the stored transcript is
+        # much larger because prompt cutting only clips the request copy.
+        self.assertEqual(session.last_prompt_tokens, 0)
+        self.assertEqual(session.last_prompt_message_count, 0)
+        self.assertEqual(session._projected_input_tokens(),
+                         tokens.estimate_messages_tokens(session.messages))
+
+    def test_cache_stable_mode_keeps_all_previously_sent_messages_identical(self):
+        messages = [{"role": "system", "content": "system"},
+                    {"role": "user", "content": "task"}]
+        messages += self._tool_exchange("a", "A" * 1000)
+        state = {}
+        first = prompt_cut.cut_messages_for_request(
+            messages, max_tokens=0, old_tool_chars=300,
+            stable=True, state=state)
+        messages += self._tool_exchange("b", "B" * 1000)
+        second = prompt_cut.cut_messages_for_request(
+            messages, max_tokens=0, old_tool_chars=300,
+            stable=True, state=state)
+        for old, new in zip(first, second):
+            self.assertEqual(old["content"], new["content"])
+        # Even the newest output was fixed to the stable cap on first send.
+        self.assertEqual(len(second[3]["content"]), 300)
+
+    def test_sliding_mode_changes_earlier_prefix_as_outputs_age(self):
+        messages = [{"role": "system", "content": "system"},
+                    {"role": "user", "content": "task"}]
+        messages += self._tool_exchange("a", "A" * 1000)
+        first = prompt_cut.cut_messages_for_request(
+            messages, max_tokens=0, keep_recent_tool_messages=1,
+            old_tool_chars=100, recent_tool_chars=1000, stable=False)
+        messages += self._tool_exchange("b", "B" * 1000)
+        second = prompt_cut.cut_messages_for_request(
+            messages, max_tokens=0, keep_recent_tool_messages=1,
+            old_tool_chars=100, recent_tool_chars=1000, stable=False)
+        self.assertEqual(len(first[3]["content"]), 1000)
+        self.assertLessEqual(len(second[3]["content"]), 100)
+        self.assertNotEqual(first[3]["content"], second[3]["content"])
+
+    def test_stable_budget_clips_new_tail_without_rewriting_frozen_prefix(self):
+        state = {}
+        messages = [{"role": "system", "content": "system"},
+                    {"role": "user", "content": "task"}]
+        messages += self._tool_exchange("a", "A" * 380)
+        messages += self._tool_exchange("b", "B" * 380)
+        first = prompt_cut.cut_messages_for_request(
+            messages, max_tokens=0, old_tool_chars=400,
+            stable=True, state=state)
+        budget = tokens.estimate_messages_tokens(first) + 95
+        messages += self._tool_exchange("c", "C" * 5000)
+        second = prompt_cut.cut_messages_for_request(
+            messages, max_tokens=budget, old_tool_chars=400,
+            stable=True, state=state)
+        for old, new in zip(first, second):
+            self.assertEqual(old["content"], new["content"])
+        self.assertLessEqual(len(second[-1]["content"]), 240)
+        self.assertLessEqual(tokens.estimate_messages_tokens(second), budget)
+
+    def test_stable_budget_hard_reset_is_frozen_for_later_requests(self):
+        state = {}
+        messages = [{"role": "system", "content": "system"},
+                    {"role": "user", "content": "task"}]
+        for call_id in "abc":
+            messages += self._tool_exchange(call_id, call_id * 1000)
+        first = prompt_cut.cut_messages_for_request(
+            messages, max_tokens=400, old_tool_chars=400,
+            stable=True, state=state)
+        messages += self._tool_exchange("d", "D" * 1000)
+        second = prompt_cut.cut_messages_for_request(
+            messages, max_tokens=0, old_tool_chars=400,
+            stable=True, state=state)
+        for old, new in zip(first, second):
+            self.assertEqual(old["content"], new["content"])
+
+
+class GroundedVerificationTest(_AdvancedCase):
+    def test_verify_prompt_includes_evidence_and_bounds_transcript(self):
+        messages = [
+            {"role": "user", "content": "do X"},
+            {"role": "assistant", "content": "old huge output " * 4000},
+            {"role": "user", "content": "recent message"},
+        ]
+        text = prompts.plan_verify_prompt(
+            messages, "do X", strict=True, evidence="pytest: 1 failed",
+            max_tokens=200)
+        self.assertIn("TOOL EVIDENCE", text)
+        self.assertIn("pytest: 1 failed", text)
+        self.assertIn("do X", text)
+        self.assertIn("recent message", text)
+        self.assertLess(len(text), 30_000)
+
+    def test_prompts_unchanged_without_evidence(self):
+        messages = [{"role": "user", "content": "do X"},
+                    {"role": "assistant", "content": "done"}]
+        review = prompts.plan_review_prompt(messages, "do X")
+        verify = prompts.plan_verify_prompt(messages, "do X")
+        self.assertNotIn("TOOL EVIDENCE", review)
+        self.assertNotIn("TOOL EVIDENCE", verify)
+        self.assertNotIn("ground truth", review)
+        self.assertNotIn("ground truth", verify)
+
+    def test_volatile_evidence_follows_the_append_only_conversation(self):
+        messages = [{"role": "user", "content": "do X"},
+                    {"role": "assistant", "content": "MARKER-END"}]
+        text = prompts.plan_verify_prompt(
+            messages, "do X", evidence="EVIDENCE-MARKER")
+        self.assertLess(text.index("MARKER-END"),
+                        text.index("EVIDENCE-MARKER"))
+
+    def test_evidence_includes_recent_tool_output_and_command_result(self):
+        session = self.new_session(
+            start=True, grounded_verify=True,
+            verify_command=["printf evidence-ok"])
+        session.messages.append(
+            {"role": "tool", "tool_call_id": "x",
+             "content": "tool-output-marker"})
+        evidence, failed = session._verification_evidence()
+        self.assertIn("tool-output-marker", evidence)
+        self.assertIn("evidence-ok", evidence)
+        self.assertEqual(failed, [])
+
+    def test_failed_verify_command_forces_incomplete_without_llm_call(self):
+        session = self.new_session(
+            plan=True, plan_strategy="plan-verify2", grounded_verify=True,
+            verify_command=["false"])
+        with mock.patch.object(utils, "call_openai_server",
+                               side_effect=AssertionError("LLM called")):
+            status, summary = session._verify_plan_completion()
+        self.assertEqual(status, planning.VERIFY_INCOMPLETE)
+        self.assertIn("Verification command failed", summary)
 
 
 class SessionIdLineTest(_AdvancedCase):
