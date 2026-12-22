@@ -158,6 +158,7 @@ class SubAgent:
             tools_dict=tools_dict,
             allowed_dir=parent.allowed_dir,
             plan_mode=self.wants_plan_mode(parent),
+            full_file_access=bool(getattr(parent, "full_file_access", False)),
         )
         report_path = self._report_path(parent)
         preamble = (
@@ -330,6 +331,8 @@ class SubAgent:
         child.allowed_tools = self._resolve_tools(parent)
         # Sandbox + shell (sub-agents never widen the parent's permissions).
         child.allowed_dir = parent.allowed_dir
+        child.full_file_access = bool(
+            getattr(parent, "full_file_access", False))
         child.enable_shell = bool(self.enable_shell and parent.args.enable_shell)
         # Where the child's own history lives (isolated under the parent session).
         # This is also where its report.md goes: the system prompt tells the

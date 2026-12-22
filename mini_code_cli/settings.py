@@ -85,8 +85,8 @@ SETTINGS_GROUPS = (
                   "nudge_limit")),
     ("Compaction", ("compaction_strategy",)),
     ("Tools & permissions",
-     ("enable_shell", "enable_subagents", "enable_skills", "sudo",
-      "ask_permission", "background")),
+     ("enable_shell", "full_file_access", "enable_subagents", "enable_skills",
+      "sudo", "ask_permission", "background")),
     ("Runtime limits", ("tool_timeout", "llm_timeout")),
     ("Agent behaviour", ("runtime_strategy", "dynamic_todo_tracking",
                          "auto_mode", "scratchpad")),
@@ -171,6 +171,10 @@ def _specs():
             "enable-shell", "enable_shell", "bool", False, cache="tools",
             label="Shell execution",
             help="Allow run_shell_command. Destructive commands are still refused and risky ones ask for confirmation."),
+        SettingSpec(
+            "full-file-access", "full_file_access", "bool", False, cache="prompt",
+            label="Full File Access Mode",
+            help="Allow file tools and shell working directories to access paths outside --allowed-dir (useful on SSH hosts). Shell safety and permission prompts still apply."),
         SettingSpec(
             "enable-subagents", "enable_subagents", "bool", False, cache="tools",
             label="Sub-agents",

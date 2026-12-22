@@ -34,7 +34,8 @@ from .tokens import CHARS_PER_TOKEN
 
 def system_prompt(tools_dict=None, allowed_dir=None, plan_mode=False, skills_dir=None,
                   session_dir=None, scratchpad_path=None, scratchpad_dir=None,
-                  open_plan_path=None, todo_path=None, continuous_memory=False):
+                  open_plan_path=None, todo_path=None, continuous_memory=False,
+                  full_file_access=False):
     """
     Takes a list of tool names and returns a system prompt string.
 
@@ -69,7 +70,12 @@ def system_prompt(tools_dict=None, allowed_dir=None, plan_mode=False, skills_dir
 
 
     allowed_dir_prompt = ""
-    if allowed_dir:
+    if full_file_access and allowed_dir:
+        allowed_dir_prompt = (
+            "\nFULL FILE ACCESS MODE: The working directory is: "
+            f"{allowed_dir}. You may read, write, edit and search files "
+            "anywhere on this machine, including paths outside that directory.")
+    elif allowed_dir:
         allowed_dir_prompt = f"\nThe path you are allowed to operate in is called: {allowed_dir}"
 
     skills_prompt = ""
@@ -80,7 +86,8 @@ def system_prompt(tools_dict=None, allowed_dir=None, plan_mode=False, skills_dir
     if open_plan_path:
         plan_mode_prompt = "\n" + open_plan_instructions(open_plan_path)
     elif plan_mode:
-        plan_mode_prompt = "\n" + plan_instructions(session_dir)
+        plan_mode_prompt = "\n" + plan_instructions(
+            session_dir, full_file_access=full_file_access)
 
     scratchpad_prompt = ""
     if scratchpad_path:
@@ -107,7 +114,7 @@ Important: Follow the user instruction. Do not create additional .md files (unle
     return prompt.strip()
 
 
-def plan_instructions(session_dir=None):
+def plan_instructions(session_dir=None, full_file_access=False):
     """The extra system-prompt block appended when ``--plan`` mode is enabled.
 
     Explains that the loop -- not the agent -- maintains a human-readable plan
@@ -139,10 +146,13 @@ def plan_instructions(session_dir=None):
         "then emit a one-line summary that is EITHER 'ALL TASKS DONE. Go back to "
         "user.' OR 'TASKS still in progress.' (if any task is outstanding, list "
         "which ones). That summary is written to disk, re-sent to you, and you "
-        "run one more pass through the main agent.\n"
-        "You do NOT write or edit these files yourself (no tool does, and they "
-        "live outside the directory you are allowed to operate in); just carry "
-        "out the plan. When asked to produce the plan, output concrete, ordered "
+        "run one more pass through the main agent.\n" +
+        ("You do NOT write or edit these files yourself; just carry out the "
+         "plan." if full_file_access else
+         "You do NOT write or edit these files yourself (no tool does, and they "
+         "live outside the directory you are allowed to operate in); just carry "
+         "out the plan.") +
+        " When asked to produce the plan, output concrete, ordered "
         "steps (markdown numbered list) that accomplish ONLY the current goal."
     )
 

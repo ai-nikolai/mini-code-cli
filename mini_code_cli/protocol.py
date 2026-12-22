@@ -982,6 +982,8 @@ def _make_session(args, console):
                 "server_url": self.server_url,
                 "restored": bool(self.restored_session),
                 "permissions": permission,
+                "full_file_access": bool(
+                    getattr(self, "full_file_access", False)),
                 "always_allowed_tools": sorted(
                     getattr(self, "session_allowed_tools", set())),
                 "tool_provider_errors": list(

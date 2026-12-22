@@ -53,6 +53,7 @@ providers are managed globally. Display settings are the final group.
 | Setting | Label | Help | Choices |
 | --- | --- | --- | --- |
 | `enable-shell` | Shell execution | Allow run_shell_command. Destructive commands are still refused and risky ones ask for confirmation. |  |
+| `full-file-access` | Full File Access Mode | Allow file tools and shell working directories to access paths outside --allowed-dir (useful on SSH hosts). Shell safety and permission prompts still apply. |  |
 | `enable-subagents` | Sub-agents | Expose built-in sub-agent tools that delegate work to nested sessions. |  |
 | `enable-skills` | Skills | Expose .mini skills tools, including run_skill (Python execution in the skill directory). |  |
 | `sudo` | Sudo mode | Skip permission prompts for non-destructive tool calls. DENY-tier commands are still blocked. |  |
