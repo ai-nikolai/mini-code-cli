@@ -157,7 +157,7 @@ def _skill_metadata(allowed_dir, skill_name):
         return skill_name, ""
 
     description = ""
-    title = skill_name
+    title = ""
     for line in content.splitlines():
         stripped = line.strip()
         if not title and stripped.startswith("#"):
@@ -171,6 +171,20 @@ def _skill_metadata(allowed_dir, skill_name):
         description = stripped
         break
     return (title or skill_name), description
+
+
+def available_skills(allowed_dir):
+    """Return metadata for every skill currently present in ``.mini``."""
+    result = []
+    for name in _list_skill_names(allowed_dir):
+        title, description = _skill_metadata(allowed_dir, name)
+        result.append({
+            "name": name,
+            "title": title or name,
+            "description": description,
+            "scripts": list_scripts(allowed_dir, name),
+        })
+    return result
 
 
 # -- tools -----------------------------------------------------------------

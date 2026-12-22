@@ -76,7 +76,7 @@ Each event has a `type`. Common events:
 | Event | Notes |
 | --- | --- |
 | `ready` | `protocol`, `version`, `session_id`, `restored`, `state`, `transcript`. |
-| `state` | Full snapshot: `session_id`, `session_dir`, `allowed_dir`, `model`, `server_url`, `display_mode`, feature flags, `plan`, `goal`, `todos`, `background_tasks`, `usage`, `segment_usage`, `context` (`fraction`, `projected_tokens`, `estimated_tokens`, `window`, `limit`, `breakdown` mapping categories to token estimates, with tool outputs split per tool and skill.md file contents in their own category), `busy`, `paused`. |
+| `state` | Full snapshot: `session_id`, `session_dir`, `allowed_dir`, `model`, `server_url`, `display_mode`, feature flags, `skills` (available `.mini` skill metadata), `plan`, `goal`, `todos`, `background_tasks`, `usage`, `segment_usage`, `context` (`fraction`, `projected_tokens`, `estimated_tokens`, `window`, `limit`, `breakdown` mapping categories to token estimates, with tool outputs split per tool and skill.md file contents in their own category), `busy`, `paused`. |
 | `user.message` | Echo of the accepted prompt. |
 | `turn.start` / `turn.end` | Lifecycle of one user turn; `turn.end.cancelled` is true after a cancel. |
 | `paused` / `resumed` | The active turn is paused at a safe boundary (`state` included) / resumed after settings changes. |

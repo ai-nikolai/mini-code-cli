@@ -83,6 +83,38 @@ class DanglingToolCallTest(unittest.TestCase):
         self.assertEqual([m["role"] for m in messages], ["user", "assistant"])
 
 
+class SkillsListingTest(_AdvancedCase):
+    def test_available_skills_metadata_and_command(self):
+        from mini_code_cli import skills as skills_mod
+        self.assertIn("Created skill",
+                      skills_mod.create_skill(
+                          self.workdir, "demo", "Does demo things.",
+                          title="Demo Skill"))
+        skills_mod.write_skill_file("demo/helper.py", "print('ok')\n",
+                                    self.workdir)
+        session = self.new_session(enable_skills=True)
+        available = session._skills_snapshot()
+        self.assertEqual(available, [{
+            "name": "demo",
+            "title": "Demo Skill",
+            "description": "Does demo things.",
+            "scripts": ["helper"],
+        }])
+        session._handle_command("/skills")
+        output = self.output()
+        self.assertIn("demo", output)
+        self.assertIn("Does demo things.", output)
+        self.assertIn("helper", output)
+
+    def test_available_skills_empty_when_disabled(self):
+        from mini_code_cli import skills as skills_mod
+        skills_mod.create_skill(self.workdir, "demo", "Does demo things.")
+        session = self.new_session()
+        self.assertEqual(session._skills_snapshot(), [])
+        session._handle_command("/skills")
+        self.assertIn("Skills are disabled", self.output())
+
+
 class ScratchpadTest(_AdvancedCase):
     def test_scratchpad_creates_the_file_and_describes_it_in_the_prompt(self):
         session = self.new_session(scratchpad=True)

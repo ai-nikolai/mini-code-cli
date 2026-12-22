@@ -319,6 +319,7 @@ def print_help(args, console=None):
         ("/history <n>", "show the full messages recorded for turn n"),
         ("/history last", "...for the most recent turn"),
         ("/plan", "show the current goal + plan (plan mode only)"),
+        ("/skills", "list the .mini skills available to this session"),
         ("/todo", "show the dynamic todo list (/todo clear empties it)"),
         ("/image <path>", "stage an image for the next message (/image clear)"),
         ("/context", "show how the context window is used (tokens + percentages)"),
@@ -3547,6 +3548,9 @@ class AgentSession:
         if cmd == "context":
             self._show_context()
             return True
+        if cmd == "skills":
+            self._show_skills()
+            return True
         if cmd in ("background", "bg", "tasks"):
             self._show_background(arg)
             return True
@@ -3567,6 +3571,35 @@ class AgentSession:
             return True
         self.console.note(f"Unknown command {stripped!r}. Try /help.", "warn")
         return True
+
+    def _skills_snapshot(self):
+        """Return metadata for the skills available to this session."""
+        if not getattr(self, "enable_skills", False):
+            return []
+        try:
+            return skills.available_skills(self.allowed_dir)
+        except Exception:
+            return []
+
+    def _show_skills(self):
+        """Show the .mini skills available to this session."""
+        if not getattr(self, "enable_skills", False):
+            self.console.emit(self.console.style(
+                "Skills are disabled for this session (enable --skills / "
+                "the enable-skills setting).", dim=True, fg="cyan"))
+            return
+        available = self._skills_snapshot()
+        self.console.rule("skills", fg="cyan")
+        if not available:
+            self.console.emit("No skills yet. Use create_skill to add one.")
+        else:
+            for item in available:
+                scripts = item.get("scripts") or []
+                suffix = f" [scripts: {', '.join(scripts)}]" if scripts else ""
+                description = item.get("description") or "(no description)"
+                self.console.emit(
+                    f"- {item.get('name')}: {description}{suffix}")
+        self.console.rule(char="═", fg="cyan")
 
     def _show_todos(self, arg):
         """Show or clear the dynamic todo list."""
