@@ -842,6 +842,25 @@ class SettingsCommandTest(unittest.TestCase):
         self.assertEqual(self.session.settings.values["plan_strategy"],
                          "plan-verify-step")
 
+    def test_full_file_access_setting_toggles_sandbox_live(self):
+        rows = {row["name"]: row for row in self.session.settings.rows()}
+        self.assertEqual(rows["full-file-access"]["group"],
+                         "Tools & permissions")
+        self.assertEqual(rows["full-file-access"]["label"],
+                         "Full File Access Mode")
+        self.console.read_line = mock.Mock(return_value="y")
+        self.session._handle_settings_command("full-file-access on")
+        self.assertTrue(self.session.args.full_file_access)
+        self.assertTrue(self.session.full_file_access)
+        self.assertIn("FULL FILE ACCESS MODE",
+                      self.session.messages[0]["content"])
+        self.console.read_line = mock.Mock(return_value="y")
+        self.session._handle_settings_command("full-file-access off")
+        self.assertFalse(self.session.args.full_file_access)
+        self.assertFalse(self.session.full_file_access)
+        self.assertNotIn("FULL FILE ACCESS MODE",
+                         self.session.messages[0]["content"])
+
     def test_strict_verify_and_runtime_strategy_apply_at_runtime(self):
         self.session._handle_settings_command("strict-verify on")
         self.assertTrue(self.session.strict_verify)

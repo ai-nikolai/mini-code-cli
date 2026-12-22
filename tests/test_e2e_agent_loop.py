@@ -71,7 +71,7 @@ USAGE = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
 # ---------------------------------------------------------------------------
 
 def make_args(allowed_dir, cache_dir, plan=False, enable_subagents=False,
-              plan_strategy=None):
+              plan_strategy=None, full_file_access=False):
     """Build the argparse-like namespace AgentSession.__init__ reads."""
     return argparse.Namespace(
         url="http://0.0.0.0:30000",
@@ -98,6 +98,7 @@ def make_args(allowed_dir, cache_dir, plan=False, enable_subagents=False,
         plan=plan,
         plan_strategy=plan_strategy,
         verbose=False,
+        full_file_access=full_file_access,
     )
 
 
@@ -243,6 +244,36 @@ class PlainAutoModeTest(unittest.TestCase):
         self.assertIn("not allowed outside allowed directory", tool_msgs[0].get("content", ""))
         self.assertFalse(os.path.exists(os.path.join(outside, "bad.txt")))  # nothing escaped
         shutil.rmtree(outside, ignore_errors=True)
+
+    def test_full_file_access_allows_file_tools_and_shell_cwd_outside_allowed_dir(self):
+        """Full File Access Mode lifts the allowed-dir path restriction."""
+        outside = tempfile.mkdtemp()
+        target = os.path.join(outside, "allowed.txt")
+        shell_file = os.path.join(outside, "shell.txt")
+        write_call = tool_call(
+            "c1", "write_file",
+            {"file_path": target, "content": "outside allowed"})
+        shell_call = tool_call(
+            "c2", "run_shell_command",
+            {"command": "printf shell-ok > shell.txt", "cwd": outside})
+        stub = StubLLM([
+            ("", [write_call, shell_call], USAGE),
+            ("Done.", [], USAGE),
+        ])
+        args = make_args(self.workdir, self.cache_dir,
+                         full_file_access=True)
+        args.enable_shell = True
+        session = AgentSession(args, console=silent_console())
+        try:
+            run_loop(session, "Use Full File Access Mode.", stub)
+            with open(target, "r", encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), "outside allowed")
+            with open(shell_file, "r", encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), "shell-ok")
+            self.assertIn("FULL FILE ACCESS MODE",
+                          session.messages[0]["content"])
+        finally:
+            shutil.rmtree(outside, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------

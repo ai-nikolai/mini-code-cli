@@ -81,6 +81,7 @@ given a reference implementation.
 | `--ask-permission` | off | ask before **every** tool call, including an ALLOW-tier shell command (`--sudo` disables all prompts) |
 | `--sudo` | off | **dangerous:** never ask. DENY-tier commands are still refused |
 | `--allowed-dir DIR` | `./` | sandbox for **file** tools (does not restrict the shell) |
+| `--full-file-access` | off | Full File Access Mode: allow file tools and shell working directories to access paths outside `--allowed-dir` (useful on SSH hosts); shell safety and permissions still apply |
 | `-s`, `--enable-shell` | off | allow shell execution (classifier always applies) |
 | `-g`, `--enable-subagents` | off | expose sub-agents as tools |
 | `--background` | off | enable background shell/sub-agent tasks and the `background` tool; needs `--enable-shell` or `--enable-subagents` |

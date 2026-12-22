@@ -167,6 +167,7 @@ def parse_args():
     parser.add_argument("--ask-permission", action="store_true", help="Ask for permission before any tool call.")
     parser.add_argument("--sudo", action="store_true", help="DANGEROUS: never ask for permission. Every non-destructive tool call and shell command runs automatically without confirmation. Destructive (DENY-tier) commands are still refused.")
     parser.add_argument("--allowed-dir", type=str, default=".", help="Allowed directory for file operations, default='./'")
+    parser.add_argument("--full-file-access", dest="full_file_access", action="store_true", help="Full File Access Mode: allow file tools and shell working directories to access paths outside --allowed-dir. Shell safety and permission prompts still apply.")
     parser.add_argument("-s", "--enable-shell", action="store_true", help="Allow shell execution. default= False")
     parser.add_argument("-g","--enable-subagents", action="store_true", help="Allow the agent to delegate work to sub-agents (exposed as extra tools). default= False")
     parser.add_argument("--skills", dest="enable_skills", action="store_true", help="Enable the skills feature: a local .mini directory (inside --allowed-dir) of skill.md files, skill sub-dirs, a high-level SKILLS.md summary, and executable Python scripts, exposed to the agent as list_skills/read_skill/create_skill/run_skill tools. default= False")
@@ -913,6 +914,7 @@ class AgentSession:
         if settings is None:
             self.settings.apply_to_args(args)
         self.allowed_dir = os.path.abspath(args.allowed_dir)
+        self.full_file_access = bool(getattr(args, "full_file_access", False))
         self.cache_dir = args.cache_dir if args.cache_dir else DEFAULT_CACHE_LOCATION
 
         # Mint the session id eagerly: the startup banner is printed *before* the
@@ -1563,6 +1565,7 @@ class AgentSession:
                 getattr(self.args, "compaction_strategy",
                         compaction_mod.DEFAULT_COMPACTION_STRATEGY))
                 == compaction_mod.CONTINUOUS_MEMORY),
+            full_file_access=bool(getattr(self, "full_file_access", False)),
         )
 
     def _build_initial_messages(self):
@@ -2072,12 +2075,14 @@ class AgentSession:
         ))
         if self.restored_session:
             session_line += f"{sep}[restored]"
+        access = (f"{sep}full access: on"
+                  if getattr(self, "full_file_access", False) else "")
         lines = [
             session_line,
             f"model: {oneline(self.model or '(auto)', 56)}",
             f"server: {oneline(self.server_url, 56)}",
             f"dir: {oneline(self.allowed_dir, 56)}",
-            sep.join((f"permissions: {permission}", f"shell: {shell}")),
+            sep.join((f"permissions: {permission}", f"shell: {shell}")) + access,
             sep.join((f"compaction: {self.compaction_strategy}",
                       f"planning: {planning}")),
         ]
@@ -2124,6 +2129,12 @@ class AgentSession:
         if shell_execution_enabled(self.args):
             self.console.announce_shell(
                 prompts_disabled=sudo_disables_prompts(self.args))
+
+        if getattr(self, "full_file_access", False):
+            self.console.note(
+                "Full File Access Mode enabled: file tools and shell working "
+                "directories may access paths outside --allowed-dir.",
+                "warn")
 
         # --sudo hands the agent unattended control, so make that impossible to miss.
         if sudo_disables_prompts(self.args):
@@ -2495,6 +2506,7 @@ class AgentSession:
             "model": self.model,
             "server_url": self.server_url,
             "allowed_dir": self.allowed_dir,
+            "full_file_access": bool(getattr(self, "full_file_access", False)),
             "plan_mode": bool(getattr(self, "plan_mode", False)),
             "plan_strategy": getattr(self, "plan_strategy", None),
             "compaction_strategy": getattr(self, "compaction_strategy", None),
@@ -3882,6 +3894,8 @@ class AgentSession:
         if not compaction_mod.is_strategy(self.compaction_strategy):
             self.compaction_strategy = compaction_mod.DEFAULT_COMPACTION_STRATEGY
         self.scratchpad = bool(self.args.scratchpad)
+        self.full_file_access = bool(
+            getattr(self.args, "full_file_access", False))
         self.dynamic_todo_tracking = bool(
             getattr(self.args, "dynamic_todo_tracking", False))
 
@@ -4651,7 +4665,8 @@ class AgentSession:
         # 1) Sandbox: keep every filesystem tool inside --allowed-dir. (In plan
         #    mode the tracking files are maintained by the loop directly -- not
         #    through agent tools -- so nothing here needs an exemption.)
-        if (not tool_paths_are_allowed(name, tool_params, self.allowed_dir)
+        if (not getattr(self, "full_file_access", False)
+                and not tool_paths_are_allowed(name, tool_params, self.allowed_dir)
                 and not self._is_report_file(name, tool_params)):
             # The one exemption is a sub-agent's own report.md, which lives under
             # the cache dir (outside --allowed-dir) so the parent can read it.
