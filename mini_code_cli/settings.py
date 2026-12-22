@@ -24,6 +24,7 @@ from typing import Any
 
 from . import compaction as compaction_mod
 from . import planning
+from . import prompt_cut
 from . import recovery
 from . import ui
 from . import utils
@@ -82,8 +83,12 @@ SETTINGS_GROUPS = (
     ("Model & connection", ("model", "url", "api_key")),
     ("Generation", ("temperature", "max_tokens", "max_context_tokens")),
     ("Planning", ("plan", "plan_strategy", "strict_verify", "allow_nudge",
-                  "nudge_limit")),
+                  "nudge_limit", "verify_context_tokens", "grounded_verify")),
     ("Compaction", ("compaction_strategy",)),
+    ("Prompt budget", ("prompt_cut_tokens", "prompt_cut_mode",
+                       "prompt_cut_old_tool_chars",
+                       "prompt_cut_recent_tool_chars",
+                       "prompt_cut_keep_tool_messages")),
     ("Tools & permissions",
      ("enable_shell", "full_file_access", "enable_subagents", "enable_skills",
       "sudo", "ask_permission", "background")),
@@ -148,6 +153,16 @@ def _specs():
             label="Strict verification",
             help="Use evidence-based verification prompts for planning/review stages; unproven requirements count as unfinished."),
         SettingSpec(
+            "verify-context-tokens", "verify_context_tokens", "int", 0,
+            cache="prompt",
+            label="Verify context budget (tokens)",
+            help="Token budget for the transcript rendered into plan/review/verify prompts. 0 keeps the full transcript."),
+        SettingSpec(
+            "grounded-verify", "grounded_verify", "bool", False,
+            cache="prompt",
+            label="Grounded verification",
+            help="Give the completion verifier recent tool outputs and a read-only git status/diff snapshot as ground-truth evidence."),
+        SettingSpec(
             "allow-nudge", "allow_nudge", "bool", False,
             label="Allow continuation nudge",
             help="In plan mode, ask text-only replies to continue (or answer DONE) before reviewing the plan."),
@@ -167,6 +182,35 @@ def _specs():
                 "predict-messages": "Summary plus the original messages the model predicts are worth keeping.",
                 "continuous_memory": "No summary: page old turns to an append-only log and retrieve them with memory_search/memory_read/memory_tail.",
             }),
+        SettingSpec(
+            "prompt-cut-tokens", "prompt_cut_tokens", "int", 0, cache="prompt",
+            label="Prompt cut budget (tokens)",
+            help="Estimated-token budget for each main request; large tool outputs and messages are clipped in the request copy only. 0 disables prompt cutting."),
+        SettingSpec(
+            "prompt-cut-mode", "prompt_cut_mode", "choice",
+            prompt_cut.DEFAULT_CUT_MODE, choices=prompt_cut.CUT_MODES,
+            cache="prompt",
+            label="Prompt cut mode",
+            help="How clipped tool outputs are decided across requests.",
+            choice_help={
+                "stable": "Clip each message once and keep earlier prompts byte-identical so the server prefix cache is reused (default).",
+                "sliding": "Re-clip tool outputs as they age: more recent detail, more cache misses.",
+            }),
+        SettingSpec(
+            "prompt-cut-old-tool-chars", "prompt_cut_old_tool_chars", "int",
+            prompt_cut.DEFAULT_OLD_TOOL_CHARS, cache="prompt",
+            label="Old tool output chars",
+            help="Characters kept from each old tool output in a cut request."),
+        SettingSpec(
+            "prompt-cut-recent-tool-chars", "prompt_cut_recent_tool_chars", "int",
+            prompt_cut.DEFAULT_RECENT_TOOL_CHARS, cache="prompt",
+            label="Recent tool output chars",
+            help="Characters kept from recent tool outputs in a sliding-mode cut request."),
+        SettingSpec(
+            "prompt-cut-keep-tool-messages", "prompt_cut_keep_tool_messages",
+            "int", prompt_cut.DEFAULT_KEEP_TOOL_MESSAGES, cache="prompt",
+            label="Tool outputs kept intact",
+            help="How many of the newest tool outputs are left unclipped."),
         SettingSpec(
             "enable-shell", "enable_shell", "bool", False, cache="tools",
             label="Shell execution",
@@ -683,6 +727,25 @@ class Settings:
             != DEFAULT_TOOL_TIMEOUT,
             "llm_timeout": getattr(args, "llm_timeout", DEFAULT_HTTP_TIMEOUT)
             != DEFAULT_HTTP_TIMEOUT,
+            "prompt_cut_tokens": getattr(args, "prompt_cut_tokens", 0)
+            not in (0, None),
+            "prompt_cut_mode": getattr(
+                args, "prompt_cut_mode", prompt_cut.DEFAULT_CUT_MODE)
+            != prompt_cut.DEFAULT_CUT_MODE,
+            "prompt_cut_old_tool_chars": getattr(
+                args, "prompt_cut_old_tool_chars",
+                prompt_cut.DEFAULT_OLD_TOOL_CHARS)
+            != prompt_cut.DEFAULT_OLD_TOOL_CHARS,
+            "prompt_cut_recent_tool_chars": getattr(
+                args, "prompt_cut_recent_tool_chars",
+                prompt_cut.DEFAULT_RECENT_TOOL_CHARS)
+            != prompt_cut.DEFAULT_RECENT_TOOL_CHARS,
+            "prompt_cut_keep_tool_messages": getattr(
+                args, "prompt_cut_keep_tool_messages",
+                prompt_cut.DEFAULT_KEEP_TOOL_MESSAGES)
+            != prompt_cut.DEFAULT_KEEP_TOOL_MESSAGES,
+            "verify_context_tokens": getattr(args, "verify_context_tokens", 0)
+            not in (0, None),
             "runtime_strategy": getattr(
                 args, "runtime_strategy", recovery.DEFAULT_RUNTIME_STRATEGY)
             != recovery.DEFAULT_RUNTIME_STRATEGY,

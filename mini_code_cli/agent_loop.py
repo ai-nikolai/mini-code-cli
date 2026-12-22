@@ -1031,6 +1031,9 @@ class AgentSession:
         # -> exact content sent for that message. Keeping it per session lets
         # later requests extend the prompt without rewriting earlier tokens.
         self._prompt_cut_state = {}
+        # Size and shape of the most recent cut request, for protocol state,
+        # /context and the event log. None while prompt cutting is off.
+        self._last_prompt_cut = None
         self._pending_images = []
 
         self.scratchpad = bool(getattr(self.args, "scratchpad", False))
@@ -1319,6 +1322,7 @@ class AgentSession:
             self._prepare_agent_files()
             self.messages = restored
             self._prompt_cut_state = {}
+            self._last_prompt_cut = None
             self._memory_log = None
             self._memory_cursor = 0
             self.summary = records
@@ -1391,6 +1395,7 @@ class AgentSession:
         self._prompt_cut_state = {}
         self._memory_log = None
         self._memory_cursor = 0
+        self._last_prompt_cut = None
         self.restored_session = False
         self.event_log = None
         self._event_log_ready = False
@@ -2002,6 +2007,7 @@ class AgentSession:
 
         self.messages = messages
         self._prompt_cut_state = {}
+        self._last_prompt_cut = None
         # Keep the append-only log intact (it is the full journal), but do not
         # re-append restored messages that are already logged.
         self._memory_cursor = len(self.messages)
@@ -2697,6 +2703,9 @@ class AgentSession:
 
     def _call_llm(self, purpose, messages, **kwargs):
         """Call the model server and log the exact request/response."""
+        # ``event_extra`` describes the request to the event log only; it is
+        # not an argument of the underlying OpenAI-compatible call.
+        event_extra = kwargs.pop("event_extra", None)
         request_id = None
         started = time.monotonic()
         if self.event_log is not None and self._event_log_ready:
@@ -2709,7 +2718,8 @@ class AgentSession:
                     max_tokens=kwargs.get("max_tokens"),
                     timeout=kwargs.get("timeout"),
                     tools=kwargs.get("tools"),
-                    segment=getattr(self, "history_index", None))
+                    segment=getattr(self, "history_index", None),
+                    extra=event_extra)
             except Exception:
                 request_id = None
         self._last_llm_request_id = request_id
@@ -2853,6 +2863,41 @@ class AgentSession:
         except (TypeError, ValueError):
             return 0
         return max(0, raw)
+
+    def _prompt_cut_stats(self, budget, mode, request_messages):
+        """Describe how much the request copy shrank, for state/logging.
+
+        ``request_messages`` is the cut copy that is about to be sent; the
+        persisted ``self.messages`` is untouched, so comparing the two is what
+        tells a protocol client (or the event log) how big the real request was
+        as opposed to the full-transcript estimate.
+        """
+        stats = {"budget": int(budget), "mode": str(mode)}
+        try:
+            before = tokens_mod.estimate_messages_tokens(self.messages)
+            after = tokens_mod.estimate_messages_tokens(request_messages)
+        except Exception:
+            return stats
+        clipped = sum(
+            1 for original, sent in zip(self.messages, request_messages)
+            if original.get("content") != sent.get("content"))
+        stats.update({
+            "estimated_before": int(before),
+            "estimated_after": int(after),
+            "saved_tokens": max(0, int(before) - int(after)),
+            "clipped_messages": clipped,
+        })
+        return stats
+
+    def prompt_cut_snapshot(self):
+        """Last request's prompt-cut stats, or ``None`` when cutting is off.
+
+        Protocol clients use this so the context they report (and the bar the
+        user sees) describes the request actually sent rather than the uncut
+        transcript estimate.
+        """
+        stats = getattr(self, "_last_prompt_cut", None)
+        return dict(stats) if stats else None
 
     def _run_evidence_command(self, command, cwd, timeout, shell=False):
         """Run one evidence command in its own process group, cancellably.
@@ -3949,6 +3994,11 @@ class AgentSession:
             max_output_tokens=getattr(self.args, "max_tokens", None),
         )
         if getattr(self, "messages", None) and not self.args.system_prompt:
+            # The system prompt is replaced *in place*, so a frozen prompt-cut
+            # copy of the old text (keyed by id(message)) would otherwise be
+            # sent verbatim to the model for the rest of the session.
+            self._prompt_cut_state = {}
+            self._last_prompt_cut = None
             self.messages[0]["content"] = self._render_system_prompt()
         elif (announce and cache_effects & {"tools", "prompt"}
               and self.args.system_prompt):
@@ -4324,6 +4374,19 @@ class AgentSession:
             f"Compaction at  : {limit:>12,} tokens  ({limit_pct:>5.1f}% of window)",
             "",
         ]
+        cut = self.prompt_cut_snapshot()
+        if cut:
+            if "estimated_after" in cut:
+                lines.insert(3, (
+                    f"Prompt cut     : {cut['budget']:>12,} tokens  "
+                    f"({cut['mode']}; last request "
+                    f"{cut['estimated_before']:,} -> {cut['estimated_after']:,}, "
+                    f"saved {cut['saved_tokens']:,}; "
+                    f"{cut['clipped_messages']} clipped message(s))"))
+            else:
+                lines.insert(3, (
+                    f"Prompt cut     : {cut['budget']:>12,} tokens  "
+                    f"({cut['mode']})"))
         rows = [(label, value) for label, value in breakdown.items() if value > 0]
         if rows:
             lines.append(f"{'category':<22} {'tokens':>10}  {'% window':>8}  {'% used':>8}")
@@ -4601,7 +4664,24 @@ class AgentSession:
                     changed = True
             index = cursor
         if changed:
+            previous = target[:]
             target[:] = repaired
+            if target is getattr(self, "messages", None):
+                # The transcript was rebuilt in place. Frozen prompt-cut copies
+                # are keyed by id(message) and no longer describe these
+                # objects, and the index-based continuous-memory cursor may now
+                # point at a different message. Drop the frozen state and pull
+                # the cursor back to the first message that moved.
+                self._prompt_cut_state = {}
+                cursor = int(getattr(self, "_memory_cursor", 0) or 0)
+                if cursor:
+                    limit = min(cursor, len(previous), len(target))
+                    common = 0
+                    while (common < limit
+                           and previous[common] is target[common]):
+                        common += 1
+                    if common < cursor:
+                        self._memory_cursor = common
         return changed
 
     def _run_tool_calls(self, tool_calls):
@@ -5114,6 +5194,7 @@ class AgentSession:
             # The transcript was replaced; cached clipping decisions no longer
             # describe these message objects.
             self._prompt_cut_state = {}
+            self._last_prompt_cut = None
             # The paged rollover reuses system/preamble/tail messages that are
             # already logged and adds a synthetic checkpoint; baseline the
             # cursor at the rebuilt transcript so only future appends are logged.
@@ -5170,6 +5251,7 @@ class AgentSession:
         sent_message_count = len(self.messages)
         request_messages = self.messages
         cut_budget = self._prompt_cut_budget()
+        cut_stats = None
         if cut_budget > 0:
             cut_mode = getattr(self.args, "prompt_cut_mode",
                                prompt_cut.DEFAULT_CUT_MODE)
@@ -5187,6 +5269,9 @@ class AgentSession:
                     prompt_cut.DEFAULT_RECENT_TOOL_CHARS),
                 stable=stable,
                 state=self._prompt_cut_state if stable else None)
+            cut_stats = self._prompt_cut_stats(
+                cut_budget, cut_mode, request_messages)
+        self._last_prompt_cut = cut_stats
         self.console.start_thinking()
         self._begin_activity(
             f"waiting for LLM response ({self.model or 'model'})")
@@ -5208,6 +5293,8 @@ class AgentSession:
                             self.console, "stream_delta", None),
                         cancel_check=getattr(
                             self.console, "is_cancelled", None),
+                        event_extra=({"prompt_cut": cut_stats}
+                                     if cut_stats else None),
                     ))
         finally:
             self.console.stop_thinking()
