@@ -47,13 +47,21 @@ class NeedsPermissionTest(unittest.TestCase):
         self.assertFalse(permissions.needs_permission(
             args, "rm -rf build", shell_safety_utils.ASK))
 
-    def test_sudo_still_prompts_for_git_commands(self):
-        args = make_args(sudo=True, ask_permission=False, enable_shell=True)
+    def test_git_prompts_but_sudo_still_bypasses_them(self):
+        # git is ASK tier for an ordinary session, so it is confirmed.
         tier, reason = shell_safety_utils.classify_command("git status")
         self.assertEqual(tier, shell_safety_utils.ASK)
         self.assertIn("git", reason)
-        self.assertTrue(permissions.needs_permission(args, "git status", tier))
         self.assertTrue(permissions.needs_permission(
+            make_args(), "git status", tier))
+        self.assertTrue(permissions.needs_permission(
+            make_args(), "cd repo && git push", shell_safety_utils.ALLOW))
+        # --sudo wins outright: unattended runs must not stop on a git prompt
+        # (a headless benchmark session has nobody to answer it, so the call
+        # would be denied).
+        args = make_args(sudo=True, ask_permission=False, enable_shell=True)
+        self.assertFalse(permissions.needs_permission(args, "git status", tier))
+        self.assertFalse(permissions.needs_permission(
             args, "cd repo && git push", shell_safety_utils.ALLOW))
         self.assertFalse(permissions.needs_permission(
             args, "ls -la", shell_safety_utils.ALLOW))

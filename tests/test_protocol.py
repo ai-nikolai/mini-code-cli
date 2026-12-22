@@ -417,7 +417,7 @@ class ProtocolModeTest(unittest.TestCase):
             proc.close()
             llm.close()
 
-    def test_sudo_still_asks_for_git_commands(self):
+    def test_sudo_runs_git_commands_without_asking(self):
         llm = _MockLLM([
             {"kind": "tool_call", "call_id": "call-1",
              "name": "run_shell_command",
@@ -430,16 +430,12 @@ class ProtocolModeTest(unittest.TestCase):
         try:
             proc.read_until(lambda e: e.get("type") == "ready")
             proc.send({"type": "prompt", "id": "u1", "text": "git version"})
-            events = proc.read_until(
-                lambda e: e.get("type") == "permission.request")
-            perm = events[-1]
-            self.assertEqual(perm.get("shell_cmd"), "git --version")
-            proc.send({"type": "response", "id": perm["id"],
-                       "value": "allow"})
             events = proc.read_until(lambda e: e.get("type") == "turn.end")
+            # --sudo bypasses every prompt, git included: an unattended client
+            # has nobody to answer a permission.request.
             self.assertEqual(
                 len([e for e in proc.events
-                     if e.get("type") == "permission.request"]), 1)
+                     if e.get("type") == "permission.request"]), 0)
             self.assertTrue(any(
                 e.get("type") == "tool.end" and e.get("name") == "run_shell_command"
                 and e.get("ok") for e in events))

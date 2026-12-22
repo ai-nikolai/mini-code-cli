@@ -78,8 +78,8 @@ given a reference implementation.
 | `--prompt TEXT` | — | initial user prompt |
 | `-a`, `--auto-mode` | off | keep querying the model and running tools until no tool calls remain |
 | `--agent-md FILE` | — | append an `agent.md` file after the system prompt (e.g. `./skill.md`) |
-| `--ask-permission` | off | ask before **every** tool call, including an ALLOW-tier shell command (`--sudo` disables regular prompts; git still asks) |
-| `--sudo` | off | **dangerous:** skip regular prompts. DENY-tier commands are still refused; git commands still ask for confirmation |
+| `--ask-permission` | off | ask before **every** tool call, including an ALLOW-tier shell command (`--sudo` disables all prompts) |
+| `--sudo` | off | **dangerous:** never ask. DENY-tier commands are still refused |
 | `--allowed-dir DIR` | `./` | sandbox for **file** tools (does not restrict the shell) |
 | `--full-file-access` | off | Full File Access Mode: allow file tools and shell working directories to access paths outside `--allowed-dir` (useful on SSH hosts); shell safety and permissions still apply |
 | `-s`, `--enable-shell` | off | allow shell execution (classifier always applies) |
@@ -392,8 +392,9 @@ command into one of three tiers:
 | **ASK** | `rm file`, `git ...`, `sudo ...`, `chmod`, `curl ... \| sh` | requires your confirmation |
 | **ALLOW** | `ls`, `cat`, `python -m pytest` | runs without prompting |
 
-`--sudo` removes the regular confirmation prompts (ASK tier and `--ask-permission`); DENY
-commands are still refused and git commands still ask for confirmation. With no flags, an ASK-tier command prompts and an ALLOW-tier one runs unaided.
+`--sudo` removes the confirmation prompts (ASK tier, git commands and `--ask-permission`);
+DENY commands are still refused. With no flags, an ASK-tier command prompts and an
+ALLOW-tier one runs unaided.
 
 > [!WARNING]
 > The classifier is **always enforced** — even in auto-mode and with `--sudo` — so the agent

@@ -79,8 +79,9 @@ _DISK_WIPE = [
 ]
 
 # ``git`` subcommands can rewrite history, push code, or discard work, so they
-# always ask -- even in --sudo mode. Match git as a command token at the start
-# of a shell segment (plus optional VAR=value prefixes), not as an argument.
+# are ASK tier rather than ALLOW. --sudo bypasses this like every other prompt.
+# Match git as a command token at the start of a shell segment (plus optional
+# VAR=value prefixes), not as an argument.
 _GIT_COMMAND = re.compile(
     r"(?:^|[;&|()\n]\s*)(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:\S*/)?git(?:\s|$)")
 
@@ -126,7 +127,7 @@ def classify_command(command):
         if pat.search(text):
             return DENY, _TIER_REASON[DENY]
 
-    # 2) Git commands always need confirmation (including in --sudo mode).
+    # 2) Git commands need confirmation (unless --sudo bypasses prompts).
     if is_git_command(text):
         return ASK, "git commands require confirmation"
 

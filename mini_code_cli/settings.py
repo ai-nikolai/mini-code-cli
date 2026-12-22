@@ -230,7 +230,7 @@ def _specs():
         SettingSpec(
             "sudo", "sudo", "bool", False,
             label="Sudo mode",
-            help="Skip permission prompts for non-destructive tool calls. DENY-tier commands are still blocked, and git commands still ask for confirmation."),
+            help="Skip permission prompts for non-destructive tool calls. DENY-tier commands are still blocked."),
         SettingSpec(
             "ask-permission", "ask_permission", "bool", False,
             label="Ask permission",
