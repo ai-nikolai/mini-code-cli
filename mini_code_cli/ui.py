@@ -454,7 +454,7 @@ class Console:
         self.emit(self.box(lines, title=title, fg=fg,
                            min_width=min_width))
 
-    def turn(self, role, content, accent="cyan", badge=None):
+    def turn(self, role, content, accent="cyan", badge=None, reasoning=None):
         """Render a single conversation turn (user / assistant / system).
 
         ``badge`` is an optional, already-rendered string shown on the header
@@ -475,6 +475,10 @@ class Console:
             return
         for line in text.splitlines():
             self.emit("   " + line)
+
+    def assistant_reasoning(self, reasoning):
+        """Hook for clients that surface reasoning-only model steps."""
+        return None
 
     def context_bar(self, fraction, width=10, warn=0.60, danger=0.85):
         """Render a small "how full is the context window" bar.

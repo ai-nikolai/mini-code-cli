@@ -4831,7 +4831,7 @@ class AgentSession:
             {"role": "tool", "tool_call_id": call_id, "content": str(content)},
             "tool", tool_call_id=call_id)
 
-    def _print_assistant(self, text):
+    def _print_assistant(self, text, reasoning=None):
         # A delimiter line before every agent turn keeps consecutive turns
         # visually separated (the assistant may reply several times in a row
         # in auto-mode, or right after a tool-call summary).
@@ -4841,7 +4841,7 @@ class AgentSession:
         # refreshes every turn because it is recomputed from the projection
         # (which is reset after a compaction, so the bar drops back down there).
         self.console.turn("Assistant", text, accent="green",
-                          badge=self._context_badge())
+                          badge=self._context_badge(), reasoning=reasoning)
 
     def _persist(self):
         """Write the current segment, recorder and usage totals to disk.
@@ -5168,7 +5168,9 @@ class AgentSession:
             # completion review is due again.
 
         if response_text:
-            self._print_assistant(response_text)
+            self._print_assistant(response_text, reasoning_content)
+        elif reasoning_content:
+            self.console.assistant_reasoning(reasoning_content)
 
         # Append the assistant turn exactly as the server returned it. The
         # thinking-mode ``reasoning_content`` belongs on this message and must
