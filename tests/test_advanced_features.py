@@ -44,6 +44,44 @@ class _AdvancedCase(_SessionCase):
         return session
 
 
+class DanglingToolCallTest(unittest.TestCase):
+    def test_repair_inserts_synthetic_results_and_drops_orphans(self):
+        from mini_code_cli.agent_loop import AgentSession
+        session = AgentSession.__new__(AgentSession)
+        messages = [
+            {"role": "system", "content": "SYS"},
+            {"role": "user", "content": "do it"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "function": {"name": "read_file", "arguments": "{}"}},
+                {"id": "c2", "function": {"name": "glob", "arguments": "{}"}},
+            ]},
+            {"role": "tool", "tool_call_id": "c1", "content": "already here"},
+            {"role": "user", "content": "continue"},
+        ]
+        self.assertTrue(session._repair_dangling_tool_calls(messages))
+        self.assertEqual([m.get("role") for m in messages],
+                         ["system", "user", "assistant", "tool", "tool", "user"])
+        self.assertEqual(messages[3]["tool_call_id"], "c1")
+        self.assertEqual(messages[4]["tool_call_id"], "c2")
+        self.assertIn("interrupted", messages[4]["content"])
+        self.assertEqual(messages[5]["content"], "continue")
+        # Idempotent on an already-valid transcript.
+        snapshot = [dict(m) for m in messages]
+        self.assertFalse(session._repair_dangling_tool_calls(messages))
+        self.assertEqual(messages, snapshot)
+
+    def test_repair_of_existing_orphan_tool_message(self):
+        from mini_code_cli.agent_loop import AgentSession
+        session = AgentSession.__new__(AgentSession)
+        messages = [
+            {"role": "user", "content": "q"},
+            {"role": "tool", "tool_call_id": "orphan", "content": "stale"},
+            {"role": "assistant", "content": "answer"},
+        ]
+        self.assertTrue(session._repair_dangling_tool_calls(messages))
+        self.assertEqual([m["role"] for m in messages], ["user", "assistant"])
+
+
 class ScratchpadTest(_AdvancedCase):
     def test_scratchpad_creates_the_file_and_describes_it_in_the_prompt(self):
         session = self.new_session(scratchpad=True)
@@ -744,6 +782,32 @@ class PromptStrategyTest(unittest.TestCase):
             [{"role": "user", "content": "hello"}], "SUMMARY")
         self.assertIn("[0] user: hello", keep)
         self.assertIn("JSON array", keep)
+
+
+class RepairBeforeRequestTest(_AdvancedCase):
+    def test_step_repairs_dangling_tool_call_before_sending(self):
+        session = self.new_session(start=True)
+        session.messages.extend([
+            {"role": "user", "content": "task"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "broken-call", "function": {
+                    "name": "glob", "arguments": "{}"}}]},
+            {"role": "user", "content": "continue"},
+        ])
+        stub = StubLLM([("fixed", [], USAGE)])
+        with mock.patch.object(utils, "call_openai_server", new=stub):
+            session._step()
+        sent = stub.calls[0]
+        roles = [m.get("role") for m in sent]
+        assistant_index = next(i for i, m in enumerate(sent)
+                               if m.get("role") == "assistant"
+                               and m.get("tool_calls"))
+        self.assertEqual(roles[assistant_index + 1], "tool")
+        self.assertEqual(sent[assistant_index + 1]["tool_call_id"],
+                         "broken-call")
+        self.assertIn("interrupted",
+                      sent[assistant_index + 1]["content"])
+        self.assertEqual(sent[assistant_index + 2]["content"], "continue")
 
 
 class SessionIdLineTest(_AdvancedCase):
