@@ -4668,21 +4668,43 @@ class AgentSession:
             target[:] = repaired
             if target is getattr(self, "messages", None):
                 # The transcript was rebuilt in place. Frozen prompt-cut copies
-                # are keyed by id(message) and no longer describe these
-                # objects, and the index-based continuous-memory cursor may now
-                # point at a different message. Drop the frozen state and pull
-                # the cursor back to the first message that moved.
+                # (keyed by id(message)) no longer describe these objects, and
+                # the index-based continuous-memory cursor points at the wrong
+                # messages. Drop the cut state and re-align the journal.
                 self._prompt_cut_state = {}
-                cursor = int(getattr(self, "_memory_cursor", 0) or 0)
-                if cursor:
-                    limit = min(cursor, len(previous), len(target))
-                    common = 0
-                    while (common < limit
-                           and previous[common] is target[common]):
-                        common += 1
-                    if common < cursor:
-                        self._memory_cursor = common
+                self._last_prompt_cut = None
+                self._realign_memory_journal(previous, target)
         return changed
+
+    def _realign_memory_journal(self, previous, target):
+        """Append only the messages a transcript repair actually introduced.
+
+        The repair keeps surviving message objects but drops orphan tool
+        results, normalises assistant ``tool_calls`` and inserts synthetic tool
+        messages, so indices shift.  Re-walking from the continuous-memory
+        cursor would append already-logged messages a second time; instead
+        append only the messages that were not in the journal before the
+        rebuild, then baseline the cursor at the rebuilt transcript.
+        """
+        cursor = max(int(getattr(self, "_memory_cursor", 0) or 0), 0)
+        logged_before = {id(message) for message in previous[:cursor]}
+        self._memory_cursor = len(target)
+        if self._memory_active():
+            log = self._memory_ensure()
+            if log is not None:
+                for index, message in enumerate(target):
+                    if (not isinstance(message, dict)
+                            or id(message) in logged_before):
+                        continue
+                    try:
+                        log.append(message, segment=self.history_index,
+                                   message_index=index)
+                    except Exception as exc:  # noqa: BLE001 - never break loop
+                        self.console.note(
+                            f"Could not append to continuous memory: {exc}",
+                            "warn")
+                        self._memory_cursor = index
+                        return
 
     def _run_tool_calls(self, tool_calls):
         self.console.note(f"LLM is trying to call {len(tool_calls)} tool(s).", "info")
