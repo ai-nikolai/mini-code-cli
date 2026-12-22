@@ -56,7 +56,7 @@ providers are managed globally. Display settings are the final group.
 | `full-file-access` | Full File Access Mode | Allow file tools and shell working directories to access paths outside --allowed-dir (useful on SSH hosts). Shell safety and permission prompts still apply. |  |
 | `enable-subagents` | Sub-agents | Expose built-in sub-agent tools that delegate work to nested sessions. |  |
 | `enable-skills` | Skills | Expose .mini skills tools, including run_skill (Python execution in the skill directory). |  |
-| `sudo` | Sudo mode | Skip permission prompts for non-destructive tool calls. DENY-tier commands are still blocked. |  |
+| `sudo` | Sudo mode | Skip permission prompts for non-destructive tool calls. DENY-tier commands are still blocked, and git commands still ask for confirmation. |  |
 | `ask-permission` | Ask permission | Ask for approval before every tool call. |  |
 | `background` | Background tasks | Allow long-running shell commands and sub-agents via the background tool. |  |
 

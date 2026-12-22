@@ -47,6 +47,17 @@ class NeedsPermissionTest(unittest.TestCase):
         self.assertFalse(permissions.needs_permission(
             args, "rm -rf build", shell_safety_utils.ASK))
 
+    def test_sudo_still_prompts_for_git_commands(self):
+        args = make_args(sudo=True, ask_permission=False, enable_shell=True)
+        tier, reason = shell_safety_utils.classify_command("git status")
+        self.assertEqual(tier, shell_safety_utils.ASK)
+        self.assertIn("git", reason)
+        self.assertTrue(permissions.needs_permission(args, "git status", tier))
+        self.assertTrue(permissions.needs_permission(
+            args, "cd repo && git push", shell_safety_utils.ALLOW))
+        self.assertFalse(permissions.needs_permission(
+            args, "ls -la", shell_safety_utils.ALLOW))
+
     def test_sudo_does_not_override_the_deny_tier(self):
         # DENY is refused before any permission question is asked, so --sudo
         # "winning" here must never be read as "destructive commands are ok".

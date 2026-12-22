@@ -922,6 +922,9 @@ class ClassifyCommandTest(unittest.TestCase):
         "chown root file",
         "sudo apt install cowsay",
         "find . -name '*.tmp' -delete",
+        "git status",
+        "git commit -m 'save work'",
+        "cd repo && git push",
     ]
     ALLOW = [
         "ls -la",
@@ -929,7 +932,7 @@ class ClassifyCommandTest(unittest.TestCase):
         "grep -n apple fruit.txt",
         "python -m pytest tests/ -q",
         "echo hi | tr a-z A-Z",
-        "git status",
+        "echo git status",
     ]
 
     def test_deny_tier(self):
@@ -957,6 +960,14 @@ class ClassifyCommandTest(unittest.TestCase):
     def test_a_list_of_argv_is_joined_before_classifying(self):
         tier, _ = shell_safety_utils.classify_command(["rm", "-rf", "/"])
         self.assertEqual(tier, shell_safety_utils.DENY)
+
+    def test_git_command_detection_is_command_position_aware(self):
+        self.assertTrue(shell_safety_utils.is_git_command("git status"))
+        self.assertTrue(shell_safety_utils.is_git_command("cd x && git push"))
+        self.assertTrue(shell_safety_utils.is_git_command("FOO=1 git log"))
+        self.assertTrue(shell_safety_utils.is_git_command("/usr/bin/git fetch"))
+        self.assertFalse(shell_safety_utils.is_git_command("echo git status"))
+        self.assertFalse(shell_safety_utils.is_git_command("digit --help"))
 
     def test_tiers_are_mutually_exclusive(self):
         for cmd in self.DENY + self.ASK + self.ALLOW:

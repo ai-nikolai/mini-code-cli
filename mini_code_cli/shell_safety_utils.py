@@ -78,6 +78,12 @@ _DISK_WIPE = [
     r"\bwipefs\b",
 ]
 
+# ``git`` subcommands can rewrite history, push code, or discard work, so they
+# always ask -- even in --sudo mode. Match git as a command token at the start
+# of a shell segment (plus optional VAR=value prefixes), not as an argument.
+_GIT_COMMAND = re.compile(
+    r"(?:^|[;&|()\n]\s*)(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:\S*/)?git(?:\s|$)")
+
 # Commands worth a warning/confirmation before running.
 _ASK_COMMANDS = [
     r"\brm\b",                          # file deletion (rm -rf / caught by DENY first)
@@ -120,13 +126,25 @@ def classify_command(command):
         if pat.search(text):
             return DENY, _TIER_REASON[DENY]
 
-    # 2) Then any ask rule.
+    # 2) Git commands always need confirmation (including in --sudo mode).
+    if is_git_command(text):
+        return ASK, "git commands require confirmation"
+
+    # 3) Then any other ask rule.
     for pat in _ASK_PATTERNS:
         if pat.search(text):
             return ASK, _TIER_REASON[ASK]
 
-    # 3) Everything else is considered safe.
+    # 4) Everything else is considered safe.
     return ALLOW, _TIER_REASON[ALLOW]
+
+
+def is_git_command(command):
+    """Return True when ``command`` invokes git as a shell command."""
+    if command is None:
+        return False
+    text = command if isinstance(command, str) else " ".join(command)
+    return bool(_GIT_COMMAND.search(text.strip()))
 
 
 def is_deny(tier):
