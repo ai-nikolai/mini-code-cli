@@ -198,7 +198,7 @@ def _specs():
         SettingSpec(
             "tool-timeout", "tool_timeout", "int", DEFAULT_TOOL_TIMEOUT,
             label="Tool timeout (seconds)",
-            help="Wall-clock limit for a single tool call."),
+            help="Wall-clock limit for a single tool call. When a shell command times out, mini-code offers to raise this through 300s and 600s (capped at 600s)."),
         SettingSpec(
             "llm-timeout", "llm_timeout", "int", DEFAULT_HTTP_TIMEOUT,
             label="LLM timeout (seconds)",

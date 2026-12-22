@@ -23,7 +23,21 @@ DEFAULT_MODEL_URL = "http://0.0.0.0:30000"
 # Sampling + operational defaults.
 DEFAULT_TEMPERATURE = 1.0
 DEFAULT_TOOL_TIMEOUT = 120     # seconds before a single tool call is aborted
+TOOL_TIMEOUT_STEPS = (120, 300, 600)  # offered increases after a shell timeout
+TOOL_TIMEOUT_MAX = TOOL_TIMEOUT_STEPS[-1]
 DEFAULT_HTTP_TIMEOUT = 500     # seconds before an LLM HTTP request is aborted
+
+
+def next_tool_timeout(current):
+    """Return the next shell-timeout offer above *current*, or ``None`` at the cap."""
+    try:
+        value = int(current or 0)
+    except (TypeError, ValueError):
+        value = 0
+    for step in TOOL_TIMEOUT_STEPS:
+        if value < step:
+            return step
+    return None
 
 # History compaction is triggered by how full the *context window* is -- and by
 # nothing else. The number of messages is deliberately NOT a trigger: it is a

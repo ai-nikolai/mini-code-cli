@@ -58,8 +58,10 @@ from .config import (
     DEFAULT_MODEL_URL,
     DEFAULT_TEMPERATURE,
     DEFAULT_TOOL_TIMEOUT,
+    TOOL_TIMEOUT_MAX,
     DEFAULT_HTTP_TIMEOUT,
     compaction_budget,
+    next_tool_timeout,
     default_max_output_tokens,
 )
 from .persistence import (
@@ -4801,9 +4803,18 @@ class AgentSession:
         #    just the turns. In verbose mode everything is printed permanently.
         transient = not self.console.verbose
         func = self.tools_dict[name]["function"]
-        result = call_function_with_timeout(func, tool_params, name,
-                                            timeout_seconds=self.args.tool_timeout,
-                                            console=self.console)
+        call_params = dict(tool_params)
+        if name == "run_shell_command" and "timeout" not in call_params:
+            call_params["timeout"] = self.args.tool_timeout
+        while True:
+            result = call_function_with_timeout(
+                func, call_params, name,
+                timeout_seconds=self.args.tool_timeout,
+                console=self.console)
+            if not self._offer_timeout_increase(name, result):
+                break
+            call_params = dict(call_params)
+            call_params["timeout"] = self.args.tool_timeout
 
         self.console.tool_call_display(name, tool_params, result, transient=transient)
         self._append_tool_result(call_id, str(result))
@@ -4840,6 +4851,37 @@ class AgentSession:
         except Exception as e:
             self.console.note(f"Sub-agent '{name}' failed: {e}", "error")
             return f"Error: sub-agent '{name}' failed: {e}"
+
+    def _offer_timeout_increase(self, name, result):
+        """Offer a larger shell timeout after a timed-out shell command."""
+        if getattr(self, "background_mode", False):
+            return False
+        if name != "run_shell_command":
+            return False
+        text = str(result or "").strip().lower()
+        if not (text.startswith("error:") and "timed out" in text):
+            return False
+        current = int(getattr(self.args, "tool_timeout",
+                              DEFAULT_TOOL_TIMEOUT) or 0)
+        next_limit = next_tool_timeout(current)
+        if next_limit is None or next_limit > TOOL_TIMEOUT_MAX:
+            return False
+        options = [
+            f"Increase timeout to {next_limit}s and retry",
+            f"Keep the {current}s timeout",
+        ]
+        title = (
+            f"Shell command timed out after {current}s. "
+            f"Increase the shell timeout to {next_limit}s and retry?")
+        choice = self.console.choose(title, options, default=2)
+        if choice != 1:
+            return False
+        self._apply_settings({"tool-timeout": str(next_limit)},
+                             confirm_cache=False, announce=False)
+        self.console.note(
+            f"Shell timeout increased to {next_limit}s; retrying command.",
+            "ok")
+        return True
 
     def _ask_permission(self, name, params_str, shell_cmd, tier, reason):
         """Prompt the user to confirm a tool call (ask-permission mode).
