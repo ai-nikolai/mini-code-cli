@@ -1257,6 +1257,12 @@ class AgentSession:
             self.messages = restored
             self.summary = records
             self.history_index = int(loaded_index)
+            if self._repair_dangling_tool_calls():
+                try:
+                    save_history(self.messages, self.cache_dir,
+                                 self.unique_id, self.history_index)
+                except Exception:
+                    pass
             # A restored transcript may already contain an --agent-md user turn,
             # but the *content* is not stored anywhere else: reload the file (if
             # it is still configured) so a later compaction can re-inject it
@@ -2270,6 +2276,9 @@ class AgentSession:
         ``--runtime-strategy`` may inject a recovery prompt after repeated tool
         failures, and ``prompt-change-plan`` then starts a fresh plan.
         """
+        if self._repair_dangling_tool_calls():
+            self.console.note(
+                "Repaired an interrupted tool call in history.", "warn")
         user_message = {"role": "user", "content": user_input}
         if self._pending_images:
             user_message["content"] = media.user_content(
@@ -4156,6 +4165,87 @@ class AgentSession:
             "Starting a fresh plan after repeated failed attempts.", "info")
         self._generate_plan_and_inject(goal, recovery=True)
 
+    def _repair_dangling_tool_calls(self, messages=None):
+        """Make every assistant tool_calls batch followed by its tool results.
+
+        Interrupted turns (cancel, protocol disconnect, unexpected exception) can
+        leave an assistant ``tool_calls`` message without one or more matching
+        tool messages. OpenAI-compatible servers reject such a transcript on the
+        next request, so missing results get deterministic synthetic tool
+        messages and orphan/duplicate tool messages are dropped. Returns True
+        when *messages* was modified.
+        """
+        target = self.messages if messages is None else messages
+        if not isinstance(target, list) or not target:
+            return False
+        repaired = []
+        changed = False
+        index = 0
+        while index < len(target):
+            message = target[index]
+            if not isinstance(message, dict):
+                repaired.append(message)
+                index += 1
+                continue
+            role = message.get("role")
+            if role == "tool":
+                # Orphan tool message: its assistant tool_calls batch is gone.
+                changed = True
+                index += 1
+                continue
+            if not (role == "assistant" and message.get("tool_calls")):
+                repaired.append(message)
+                index += 1
+                continue
+            calls = message.get("tool_calls") or []
+            call_ids = []
+            normalized_calls = []
+            assistant_changed = False
+            for position, call in enumerate(calls):
+                if not isinstance(call, dict):
+                    assistant_changed = True
+                    continue
+                item = dict(call)
+                call_id = str(item.get("id") or "").strip()
+                if not call_id:
+                    call_id = f"call_repaired_{index}_{position}"
+                    item["id"] = call_id
+                    assistant_changed = True
+                call_ids.append(call_id)
+                normalized_calls.append(item)
+            assistant_message = message
+            if assistant_changed:
+                assistant_message = dict(message)
+                assistant_message["tool_calls"] = normalized_calls
+                changed = True
+            cursor = index + 1
+            existing = {}
+            while (cursor < len(target) and isinstance(target[cursor], dict)
+                   and target[cursor].get("role") == "tool"):
+                tool_message = target[cursor]
+                tool_id = str(tool_message.get("tool_call_id") or "").strip()
+                if tool_id in call_ids and tool_id not in existing:
+                    existing[tool_id] = tool_message
+                else:
+                    changed = True
+                cursor += 1
+            repaired.append(assistant_message)
+            for call_id in call_ids:
+                if call_id in existing:
+                    repaired.append(existing[call_id])
+                else:
+                    repaired.append({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": ("Error: previous tool call was interrupted "
+                                    "before a result was recorded."),
+                    })
+                    changed = True
+            index = cursor
+        if changed:
+            target[:] = repaired
+        return changed
+
     def _run_tool_calls(self, tool_calls):
         self.console.note(f"LLM is trying to call {len(tool_calls)} tool(s).", "info")
         # Show a "… calling tool" spinner (in-place, non-scrolling) while the
@@ -4444,6 +4534,7 @@ class AgentSession:
                 self.console.note(f"Could not save the {label}: {e}", "error")
                 return None
 
+        self._repair_dangling_tool_calls()
         attempt("history segment", lambda: save_history(
             self.messages, self.cache_dir, self.unique_id, self.history_index))
         attempt("history recorder", lambda: save_summary(
@@ -4582,6 +4673,10 @@ class AgentSession:
         is not appended to the transcript (and not recorded). A step that does
         call tools is kept normally.
         """
+        # Ensure no interrupted tool call can reach the model server.
+        if self._repair_dangling_tool_calls():
+            self.console.note(
+                "Repaired an interrupted tool call in history.", "warn")
         # Safe boundary: a protocol client may pause the turn here so it can
         # apply settings changes before the next model call.
         self.console.pause_point()

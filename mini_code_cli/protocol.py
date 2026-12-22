@@ -1267,44 +1267,7 @@ def _make_session(args, console):
 
         def _repair_after_cancel(self):
             """Close any dangling tool_calls so the transcript stays valid."""
-            messages = self.messages
-            index = None
-            for i in range(len(messages) - 1, -1, -1):
-                message = messages[i]
-                if not isinstance(message, dict):
-                    continue
-                if message.get("role") == "assistant" and message.get("tool_calls"):
-                    index = i
-                    break
-                if message.get("role") in ("user", "assistant") and i < len(messages) - 1:
-                    # A later user/assistant message exists; don't scan past it
-                    # into an older completed tool batch.
-                    index = None
-                    break
-            if index is None:
-                return
-            assistant = messages[index]
-            answered = set()
-            insert_at = index + 1
-            for position in range(index + 1, len(messages)):
-                message = messages[position]
-                if isinstance(message, dict) and message.get("role") == "tool":
-                    answered.add(message.get("tool_call_id"))
-                    insert_at = position + 1
-                else:
-                    break
-            missing = []
-            for call in assistant.get("tool_calls") or []:
-                call_id = (call or {}).get("id")
-                if call_id in answered:
-                    continue
-                missing.append({
-                    "role": "tool",
-                    "tool_call_id": call_id,
-                    "content": "Error: cancelled by user.",
-                })
-            for offset, entry in enumerate(missing):
-                messages.insert(insert_at + offset, entry)
+            self._repair_dangling_tool_calls()
 
         def _run_turn_cancellable(self, text, message_id=None,
                                   skip_plan=False):
@@ -1329,8 +1292,12 @@ def _make_session(args, console):
                 console.set_busy(False)
                 self._runtime_pending_prompt = None
                 try:
-                    if cancelled:
-                        self._repair_after_cancel()
+                    if self._repair_dangling_tool_calls():
+                        if cancelled:
+                            self.console.note(
+                                "Turn cancelled; dangling tool calls were "
+                                "closed with synthetic errors.", "warn")
+                    elif cancelled:
                         self.console.note("Turn cancelled.", "warn")
                     try:
                         self._persist()
