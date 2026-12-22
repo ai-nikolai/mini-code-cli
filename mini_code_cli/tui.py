@@ -208,7 +208,7 @@ class TuiConsole(Console):
         self._scroll_offset = 0
         self.render()
 
-    def turn(self, role, content, accent="cyan", badge=None):
+    def turn(self, role, content, accent="cyan", badge=None, reasoning=None):
         if not self._active:
             return super().turn(role, content, accent=accent, badge=badge)
         text = "" if content is None else str(content)

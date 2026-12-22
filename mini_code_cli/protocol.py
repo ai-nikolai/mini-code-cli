@@ -488,7 +488,7 @@ class ProtocolConsole(ui.Console):
         self.emit_event({"type": "note", "level": level,
                          "message": str(msg)})
 
-    def turn(self, role, content, accent="cyan", badge=None):
+    def turn(self, role, content, accent="cyan", badge=None, reasoning=None):
         # ``Assistant`` turns are the final reply; other roles are rendered by
         # the UI from explicit message events.  Keep this event so callers that
         # call console.turn directly still surface something useful.
@@ -498,7 +498,17 @@ class ProtocolConsole(ui.Console):
                    "content": "" if content is None else str(content)}
         if badge:
             payload["badge"] = str(badge)
+        if reasoning is not None:
+            payload["reasoning_content"] = str(reasoning)
         self.emit_event(payload)
+
+    def assistant_reasoning(self, reasoning):
+        """Surface a reasoning-only model step (e.g. before a tool call)."""
+        text = "" if reasoning is None else str(reasoning)
+        if not text:
+            return
+        self.emit_event({"type": "assistant.message", "role": "Assistant",
+                         "content": "", "reasoning_content": text})
 
     def context_bar(self, fraction, width=10, warn=0.60, danger=0.85):
         try:

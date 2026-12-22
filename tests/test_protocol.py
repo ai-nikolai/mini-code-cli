@@ -72,15 +72,15 @@ class _MockLLM:
                             chunks.append({"choices": [{
                                 "delta": {"content": piece},
                                 "finish_reason": None}]})
-                    if scripted.get("reasoning"):
-                        chunks.insert(0, {"choices": [{"delta": {
-                            "reasoning_content": scripted["reasoning"]},
-                            "finish_reason": None}]})
                     chunks.append({"choices": [{"delta": {},
                                                 "finish_reason": "stop"}]})
                     chunks.append({"usage": {
                         "prompt_tokens": 7, "completion_tokens": 4,
                         "total_tokens": 11}, "choices": []})
+                if scripted.get("reasoning"):
+                    chunks.insert(0, {"choices": [{"delta": {
+                        "reasoning_content": scripted["reasoning"]},
+                        "finish_reason": None}]})
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
@@ -209,6 +209,7 @@ class ProtocolModeTest(unittest.TestCase):
             self.assertEqual(deltas, "Hello there")
             final = [e for e in events if e["type"] == "assistant.message"]
             self.assertEqual(final[-1]["content"], "Hello there")
+            self.assertEqual(final[-1].get("reasoning_content"), "think")
             usage = [e for e in events if e["type"] == "usage"][-1]
             self.assertEqual(usage["usage"]["total_tokens"], 11)
             # Wait for the trailing state event.
@@ -233,6 +234,35 @@ class ProtocolModeTest(unittest.TestCase):
                 cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
             self.assertEqual(listing.returncode, 0)
             self.assertEqual(json.loads(listing.stdout)["sessions"], [])
+        finally:
+            proc.close()
+            llm.close()
+
+    def test_reasoning_only_tool_step_emits_previous_thoughts(self):
+        target = os.path.join(self.tmp, "thought.txt")
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write("hello\n")
+        llm = _MockLLM([
+            {"kind": "tool_call", "call_id": "c1", "name": "read_file",
+             "arguments": json.dumps({"file_path": target}),
+             "reasoning": "pre-tool thought"},
+            {"text": "done", "reasoning": "final thought"},
+        ])
+        proc = ProtocolProcess(llm.url, self.tmp,
+                               extra_args=["--auto-mode"])
+        try:
+            proc.read_until(lambda e: e.get("type") == "ready")
+            proc.send({"type": "prompt", "id": "u1", "text": "read it"})
+            events = proc.read_until(lambda e: e.get("type") == "turn.end")
+            assistant = [e for e in events
+                         if e.get("type") == "assistant.message"]
+            self.assertTrue(any(
+                e.get("content") == ""
+                and e.get("reasoning_content") == "pre-tool thought"
+                for e in assistant))
+            self.assertEqual(assistant[-1].get("content"), "done")
+            self.assertEqual(assistant[-1].get("reasoning_content"),
+                             "final thought")
         finally:
             proc.close()
             llm.close()
