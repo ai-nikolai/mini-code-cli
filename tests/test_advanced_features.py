@@ -322,6 +322,9 @@ class ContinuousMemoryTest(_AdvancedCase):
             {"role": "system", "content": "S"},
             {"role": "user", "content": "old question"},
             {"role": "assistant", "content": "old answer"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "t1", "function": {
+                    "name": "run_shell_command", "arguments": "{}"}}]},
             {"role": "tool", "tool_call_id": "t1", "content": huge},
             {"role": "user", "content": "current question"},
         ]
