@@ -18,7 +18,11 @@ falls back to ``wget`` and then to ``python3``.
 #: Where the suite bind-mounts a host directory for agent tools.
 PREFIX = "/opt/agent"
 
-NODE_VERSION = "22.14.0"
+#: Node 22.19.0 or newer is required by the pi CLI (``@earendil-works/pi-coding-agent``
+#: declares ``engines.node >=22.19.0`` and crashes at startup on 22.14.0, which is
+#: what was pinned before -- every SWE-bench pi trial then died in the
+#: install-agent-tools step). claude-code and opencode install and run fine here too.
+NODE_VERSION = "22.19.0"
 
 
 def node_commands(version=NODE_VERSION, prefix=PREFIX):
