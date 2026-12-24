@@ -238,6 +238,11 @@ class MiniCodeAgent(AgentAdapter):
         ]
         if workspace:
             argv += ["--allowed-dir", str(workspace)]
+        if container:
+            # The SWE-bench agent step binds the per-instance host dir at /out;
+            # keep the CLI's session dir there so the transcript (history_*.json,
+            # settings) survives the container for later analysis.
+            argv += ["--cache-dir", "/out/mini-session"]
         if options.get("max_context_tokens"):
             argv += ["--max-context-tokens", str(options["max_context_tokens"])]
         if options.get("compaction_strategy"):
