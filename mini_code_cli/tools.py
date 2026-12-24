@@ -30,6 +30,7 @@ import tempfile
 import urllib.parse
 import urllib.request
 
+from . import persistence
 from .config import SESSION_DIRNAME
 
 # Default timeout (seconds) for a single tool invocation. Mirrors the CLI's
@@ -99,7 +100,10 @@ def _save_shell_output(text, cwd=None):
     with ``read_file`` after the shell result was capped.
     """
     base = os.path.abspath(cwd or os.getcwd())
-    directory = os.path.join(base, SESSION_DIRNAME, SHELL_OUTPUT_DIRNAME)
+    # Read at call time so --session-namespace (.mini-bench, .mini-dev, ...)
+    # moves the shell-output folder together with the resume pointer.
+    directory = os.path.join(base, persistence.SESSION_DIRNAME,
+                             SHELL_OUTPUT_DIRNAME)
     try:
         os.makedirs(directory, exist_ok=True)
         handle = tempfile.NamedTemporaryFile(

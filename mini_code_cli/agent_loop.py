@@ -32,6 +32,7 @@ import argparse
 import subprocess
 
 from . import background as background_mod
+from . import persistence as persistence_mod
 from . import prompts
 from . import prompt_cut
 from . import shell_safety_utils
@@ -155,6 +156,8 @@ def parse_args():
 
     # Other settings:
     parser.add_argument("--cache-dir", type=str, help=f"The cache dir for the session histories. default={DEFAULT_CACHE_LOCATION}")
+    parser.add_argument("--session-namespace", type=str, default=None,
+                        help="Scope this process's session storage: the per-project .mini directory becomes .mini-<name> (resume pointer, skills, shell-output) and the default cache dir becomes ~/.cache/mini-<name>/sessions, so separate purposes (e.g. --session-namespace bench, --session-namespace dev) never share sessions with the live one. Default: $MINI_CODE_SESSION_NAMESPACE, else unset.")
     parser.add_argument("--no-settings", action="store_true", help="Do not load, prompt for, or save session settings. Useful for CI and benchmark runs.")
     parser.add_argument("--restore-session", type=str, help="A previous session to continue: its directory (e.g. ~/.cache/mini/sessions/1792028090823027-a9d77653/) or a bare session id under --cache-dir. A session folder must hold a summary_history.json recorder plus the history_{n}.json segment it names; anything else starts a fresh session.")
     parser.add_argument("-l","--load-last-session", action="store_true", help="Continue the most recent previous session recorded in the --allowed-dir .mini pointer, in place and without the resume prompt, instead of starting fresh. --restore-session takes precedence if also given.")
@@ -297,6 +300,15 @@ def parse_args():
     if args.display_mode not in ("normal", "verbose", "collapsed"):
         args.display_mode = "normal"
     args.verbose = args.display_mode == "verbose"
+
+    # Session-storage namespace (.mini-<name> + ~/.cache/mini-<name>): keeps
+    # benchmark/dev runs from sharing the resume pointer, skills dir and the
+    # session cache with the live session.
+    namespace = (getattr(args, "session_namespace", None)
+                 or os.environ.get("MINI_CODE_SESSION_NAMESPACE", ""))
+    if namespace:
+        persistence_mod.apply_session_namespace(namespace)
+    args.session_namespace = persistence_mod._clean_session_namespace(namespace)
 
     return args
 
@@ -918,7 +930,8 @@ class AgentSession:
             self.settings.apply_to_args(args)
         self.allowed_dir = os.path.abspath(args.allowed_dir)
         self.full_file_access = bool(getattr(args, "full_file_access", False))
-        self.cache_dir = args.cache_dir if args.cache_dir else DEFAULT_CACHE_LOCATION
+        self.cache_dir = (args.cache_dir if args.cache_dir
+                          else persistence_mod.DEFAULT_CACHE_LOCATION)
 
         # Mint the session id eagerly: the startup banner is printed *before* the
         # resume offer is answered, so it must be able to name the session that

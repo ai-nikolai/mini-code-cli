@@ -109,6 +109,7 @@ given a reference implementation.
 | `--tool-timeout S` | `120` | timeout for a single tool call |
 | `--max-context-tokens N` | derived | input-token budget before the history is compacted |
 | `--cache-dir DIR` | `~/.cache/mini/sessions/` | where session histories are stored |
+| `--session-namespace NAME` | — | scope session storage: `.mini` becomes `.mini-NAME` (resume pointer, skills, shell-output) and the default cache dir becomes `~/.cache/mini-NAME/sessions`, e.g. `bench` / `dev`; `$MINI_CODE_SESSION_NAMESPACE` is the fallback |
 | `--no-settings` | off | do not load, prompt for, or save session settings (useful for CI/benchmark runs) |
 | `--restore-session PATH` | — | continue a specific previous session |
 | `-l`, `--load-last-session` | off | continue the session recorded in the `.mini` pointer |

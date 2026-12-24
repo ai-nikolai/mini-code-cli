@@ -337,6 +337,7 @@ IMMUTABLE = (
     ("tui", "fixed-screen UI"),
     ("allowed-dir", "file-tool sandbox"),
     ("cache-dir", "session storage"),
+    ("session-namespace", "session storage suffix (.mini-<name>)"),
     ("restore-session", "restore target"),
     ("load-last-session", "resume mode"),
     ("prompt", "initial prompt"),
