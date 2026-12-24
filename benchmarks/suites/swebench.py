@@ -333,7 +333,11 @@ class SweBenchSuite(Suite):
                     env=adapter.container_env(trial.model),
                     mounts=list(adapter.container_mounts())
                     + [(tools_dir, container_setup.PREFIX)]
-                    + [(workspace, "/testbed")],
+                    + [(workspace, "/testbed")]
+                    # Host dir for the CLI's own session dir: mini-code writes
+                    # its transcript there (--cache-dir /out/mini-session), so
+                    # the full message history survives the container.
+                    + [(workdir, "/out")],
                     limits=trial.docker,
                     network=trial.docker.get("network"),
                     workdir="/testbed"),
