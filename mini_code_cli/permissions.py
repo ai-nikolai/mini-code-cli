@@ -26,12 +26,11 @@ shell_forces_ask_permission = shell_execution_enabled
 def sudo_disables_prompts(args):
     """Whether ``--sudo`` was passed.
 
-    In sudo mode both the regular shell-safety ASK tier and
-    ``--ask-permission`` are bypassed, so non-destructive tool calls and shell
-    commands run unattended -- except git commands, which always ask for
-    confirmation. Destructive DENY-tier commands are still refused outright:
-    this flag only removes regular prompts, not the hard safety refusals. Pure
-    function so it can be unit-tested independently of argparse / stdin.
+    In sudo mode the shell-safety ASK tier and ``--ask-permission`` are both
+    bypassed, so non-destructive tool calls and shell commands run unattended.
+    Destructive DENY-tier commands are still refused outright: this flag only
+    removes the prompts, not the hard safety refusals. Pure function so it can
+    be unit-tested independently of argparse / stdin.
     """
     return bool(getattr(args, "sudo", False))
 
@@ -44,14 +43,15 @@ def needs_permission(args, shell_cmd, shell_tier):
     classifier marked the command as risky (ASK tier) and we still need to
     confirm it. With no flags, safe (ALLOW-tier) commands run unaided.
 
-    ``--sudo`` bypasses regular prompts (both ``--ask-permission`` and the ASK
-    tier), but git commands still explicitly ask. Destructive DENY-tier
-    commands are refused earlier, independently of this function.
+    ``--sudo`` bypasses every prompt (both ``--ask-permission`` and the ASK
+    tier, including git commands), so it wins outright and this returns False.
+    Destructive DENY-tier commands are refused earlier, independently of this
+    function.
     """
     git_command = (shell_cmd is not None
                    and shell_safety_utils.is_git_command(shell_cmd))
     if sudo_disables_prompts(args):
-        return git_command
+        return False
     if getattr(args, "ask_permission", False):
         return True
     return shell_cmd is not None and (

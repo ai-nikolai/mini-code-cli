@@ -56,7 +56,7 @@ providers are managed globally. Display settings are the final group.
 | `full-file-access` | Full File Access Mode | Allow file tools and shell working directories to access paths outside --allowed-dir (useful on SSH hosts). Shell safety and permission prompts still apply. |  |
 | `enable-subagents` | Sub-agents | Expose built-in sub-agent tools that delegate work to nested sessions. |  |
 | `enable-skills` | Skills | Expose .mini skills tools, including run_skill (Python execution in the skill directory). |  |
-| `sudo` | Sudo mode | Skip permission prompts for non-destructive tool calls. DENY-tier commands are still blocked, and git commands still ask for confirmation. |  |
+| `sudo` | Sudo mode | Skip permission prompts for non-destructive tool calls. DENY-tier commands are still blocked. |  |
 | `ask-permission` | Ask permission | Ask for approval before every tool call. |  |
 | `background` | Background tasks | Allow long-running shell commands and sub-agents via the background tool. |  |
 
@@ -90,6 +90,7 @@ These are fixed at process/session startup and cannot be changed with
 - `tui` — fixed-screen UI
 - `allowed-dir` — file-tool sandbox
 - `cache-dir` — session storage
+- `session-namespace` — session storage suffix (`.mini-<name>`)
 - `restore-session` — restore target
 - `load-last-session` — resume mode
 - `prompt` — initial prompt

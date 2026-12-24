@@ -31,6 +31,7 @@ import shlex
 import subprocess
 import functools
 
+from . import persistence
 from .config import SESSION_DIRNAME
 
 # Default timeout (seconds) for a script run via run_skill.
@@ -52,8 +53,13 @@ SKILL_TOOL_NAMES = ("list_skills", "read_skill", "create_skill", "run_skill")
 
 # -- paths -----------------------------------------------------------------
 def skills_dir(allowed_dir):
-    """The ``.mini`` directory for ``allowed_dir``."""
-    return os.path.join(allowed_dir, SKILLS_DIRNAME)
+    """The ``.mini`` directory for ``allowed_dir``.
+
+    Resolved at call time from :mod:`mini_code_cli.persistence` so
+    ``--session-namespace`` (``.mini-bench``, ``.mini-dev``, ...) applies to the
+    skills folder as well as the resume pointer.
+    """
+    return os.path.join(allowed_dir, persistence.SESSION_DIRNAME)
 
 
 def summary_path(allowed_dir):

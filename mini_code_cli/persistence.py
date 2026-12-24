@@ -47,6 +47,37 @@ from .utils import coerce_usage_int
 # directory / path helpers
 # ---------------------------------------------------------------------------
 
+#: The unprefixed defaults, kept so :func:`apply_session_namespace` can always
+#: be re-applied (or cleared) from the canonical names.
+_BASE_SESSION_DIRNAME = SESSION_DIRNAME
+_BASE_CACHE_LOCATION = DEFAULT_CACHE_LOCATION
+
+
+def _clean_session_namespace(namespace):
+    """Lowercase ``namespace`` and keep only ``[a-z0-9-]`` ('' means none)."""
+    text = str(namespace or "").strip().lower()
+    cleaned = "".join(ch for ch in text if ch.isalnum() or ch == "-")
+    return cleaned.strip("-")
+
+
+def apply_session_namespace(namespace):
+    """Scope this process's session storage with ``namespace`` ('' = defaults).
+
+    ``--session-namespace bench`` moves the per-project directory to
+    ``<allowed-dir>/.mini-bench`` (resume pointer, skills, shell-output) and the
+    session cache to ``~/.cache/mini-bench/sessions``, so benchmark/dev runs
+    never share a resume pointer, a skills folder or the session list with the
+    live session.  Returns the effective ``.mini`` directory name.
+    """
+    global SESSION_DIRNAME, DEFAULT_CACHE_LOCATION
+    name = _clean_session_namespace(namespace)
+    suffix = f"-{name}" if name else ""
+    SESSION_DIRNAME = _BASE_SESSION_DIRNAME + suffix
+    DEFAULT_CACHE_LOCATION = os.path.expanduser(
+        f"~/.cache/mini{suffix}/sessions/")
+    return SESSION_DIRNAME
+
+
 def history_dir(cache_dir, session_name=""):
     """Return (creating it if needed) this session's on-disk history folder."""
     cache_dir = cache_dir or DEFAULT_CACHE_LOCATION

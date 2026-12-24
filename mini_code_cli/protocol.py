@@ -1030,6 +1030,12 @@ def _make_session(args, console):
                     "window": window,
                     "limit": limit,
                     "breakdown": breakdown,
+                    # The figures above describe the full transcript, which is
+                    # what compaction looks at. When prompt cutting is on, this
+                    # is the request that was actually sent.
+                    "prompt_cut": (self.prompt_cut_snapshot()
+                                   if hasattr(self, "prompt_cut_snapshot")
+                                   else None),
                 },
                 "busy": self.console.is_busy(),
                 "paused": self.console.is_paused(),
