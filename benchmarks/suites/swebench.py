@@ -313,8 +313,12 @@ class SweBenchSuite(Suite):
                 notes=["the instance checkout is copied to the host and "
                        "bind-mounted back for the agent and the patch"]))
 
-            agent_argv = adapter.argv(_problem_statement(instance), trial.model,
-                                      workspace="/testbed", container=True)
+            argv_kwargs = {"workspace": "/testbed", "container": True}
+            session_dir = getattr(adapter, "SWE_SESSION_DIR", None)
+            if session_dir:
+                argv_kwargs["session_dir"] = session_dir
+            agent_argv = adapter.argv(_problem_statement(instance),
+                                      trial.model, **argv_kwargs)
             if install_commands:
                 # The tools live on the bind mount, and the image's writable
                 # overlay is thrown away between execs, so /usr/local/bin
