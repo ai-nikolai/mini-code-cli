@@ -72,6 +72,10 @@ _SWE = {
 
 
 class MiniCodeAgent(AgentAdapter):
+    #: Session dir handed to the CLI in the SWE-bench agent step (the runner
+    #: bind-mounts the per-instance host dir at /out there, so the transcript
+    #: survives the container and the default ~/.cache/mini is not touched).
+    SWE_SESSION_DIR = "/out/mini-session"
     """The CLI under test."""
 
     name = "mini-code"
@@ -222,7 +226,8 @@ class MiniCodeAgent(AgentAdapter):
             _SWE, flags=_SWE["flags"] + ["--background"]),
     }
 
-    def argv(self, prompt, model, workspace=None, container=False):
+    def argv(self, prompt, model, workspace=None, container=False,
+             session_dir=None):
         """``python -m mini_code_cli --prompt ...``, mirroring a real invocation.
 
         ``--url`` is the *server root* (``http://host:port``): the CLI appends
@@ -238,11 +243,11 @@ class MiniCodeAgent(AgentAdapter):
         ]
         if workspace:
             argv += ["--allowed-dir", str(workspace)]
-        if container:
-            # The SWE-bench agent step binds the per-instance host dir at /out;
-            # keep the CLI's session dir there so the transcript (history_*.json,
-            # settings) survives the container for later analysis.
-            argv += ["--cache-dir", "/out/mini-session"]
+        if session_dir:
+            # Give the CLI its own session dir instead of the default
+            # ~/.cache/mini/sessions, which the container's bound $HOME would
+            # otherwise share with the live (production) sessions.
+            argv += ["--cache-dir", str(session_dir)]
         if options.get("max_context_tokens"):
             argv += ["--max-context-tokens", str(options["max_context_tokens"])]
         if options.get("compaction_strategy"):
@@ -283,6 +288,22 @@ class MiniCodeAgent(AgentAdapter):
         # A literal placeholder: mini_code_cli reads the flag value, so the
         # runner substitutes {env:NAME} at execution time (see runner.expand_env).
         return {model.api_key_env: _env_placeholder(model.api_key_env)}
+
+    def harness_selection(self, model):
+        """TB/harbor agent selection, with a container-local session dir.
+
+        Harbor (like apptainer) binds the host $HOME, so mini-code's default
+        ~/.cache/mini/sessions would write benchmark sessions into the live
+        production cache. /tmp is container-local and disposable.
+        """
+        selection = super().harness_selection(model)
+        kwargs = dict(selection.get("kwargs") or {})
+        template = list(kwargs.get("argv_template") or [])
+        if "--cache-dir" not in template:
+            template += ["--cache-dir", "/tmp/mini-session"]
+        kwargs["argv_template"] = template
+        selection["kwargs"] = kwargs
+        return selection
 
     def harbor_python_path(self):
         """The *package* directory, not the repository.
