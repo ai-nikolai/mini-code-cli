@@ -24,13 +24,17 @@ without the tests reaching into every module.
 """
 
 import os
+import sys
 import json
 import re
 import time
 import argparse
+import subprocess
 
 from . import background as background_mod
+from . import persistence as persistence_mod
 from . import prompts
+from . import prompt_cut
 from . import shell_safety_utils
 from . import tools
 from . import utils
@@ -41,7 +45,9 @@ from . import subagents
 from . import skills
 from . import agent_files
 from . import compaction as compaction_mod
+from . import continuous_memory as continuous_memory_mod
 from . import media
+from . import event_log as event_log_mod
 from . import planning
 from . import recovery
 from . import plan as plan_utils
@@ -53,8 +59,10 @@ from .config import (
     DEFAULT_MODEL_URL,
     DEFAULT_TEMPERATURE,
     DEFAULT_TOOL_TIMEOUT,
+    TOOL_TIMEOUT_MAX,
     DEFAULT_HTTP_TIMEOUT,
     compaction_budget,
+    next_tool_timeout,
     default_max_output_tokens,
 )
 from .persistence import (
@@ -74,6 +82,7 @@ from .persistence import (
     accumulate_usage,
     generate_unique_id,
     resolve_session_dir,
+    write_session_info,
 )
 from .sandbox import is_within_allowed_dir, tool_paths_are_allowed, _FILE_TOOL_PATH_ARGS
 from .permissions import (
@@ -147,6 +156,8 @@ def parse_args():
 
     # Other settings:
     parser.add_argument("--cache-dir", type=str, help=f"The cache dir for the session histories. default={DEFAULT_CACHE_LOCATION}")
+    parser.add_argument("--session-namespace", type=str, default=None,
+                        help="Scope this process's session storage: the per-project .mini directory becomes .mini-<name> (resume pointer, skills, shell-output) and the default cache dir becomes ~/.cache/mini-<name>/sessions, so separate purposes (e.g. --session-namespace bench, --session-namespace dev) never share sessions with the live one. Default: $MINI_CODE_SESSION_NAMESPACE, else unset.")
     parser.add_argument("--no-settings", action="store_true", help="Do not load, prompt for, or save session settings. Useful for CI and benchmark runs.")
     parser.add_argument("--restore-session", type=str, help="A previous session to continue: its directory (e.g. ~/.cache/mini/sessions/1792028090823027-a9d77653/) or a bare session id under --cache-dir. A session folder must hold a summary_history.json recorder plus the history_{n}.json segment it names; anything else starts a fresh session.")
     parser.add_argument("-l","--load-last-session", action="store_true", help="Continue the most recent previous session recorded in the --allowed-dir .mini pointer, in place and without the resume prompt, instead of starting fresh. --restore-session takes precedence if also given.")
@@ -161,15 +172,36 @@ def parse_args():
     parser.add_argument("--ask-permission", action="store_true", help="Ask for permission before any tool call.")
     parser.add_argument("--sudo", action="store_true", help="DANGEROUS: never ask for permission. Every non-destructive tool call and shell command runs automatically without confirmation. Destructive (DENY-tier) commands are still refused.")
     parser.add_argument("--allowed-dir", type=str, default=".", help="Allowed directory for file operations, default='./'")
+    parser.add_argument("--full-file-access", dest="full_file_access", action="store_true", help="Full File Access Mode: allow file tools and shell working directories to access paths outside --allowed-dir. Shell safety and permission prompts still apply.")
     parser.add_argument("-s", "--enable-shell", action="store_true", help="Allow shell execution. default= False")
     parser.add_argument("-g","--enable-subagents", action="store_true", help="Allow the agent to delegate work to sub-agents (exposed as extra tools). default= False")
     parser.add_argument("--skills", dest="enable_skills", action="store_true", help="Enable the skills feature: a local .mini directory (inside --allowed-dir) of skill.md files, skill sub-dirs, a high-level SKILLS.md summary, and executable Python scripts, exposed to the agent as list_skills/read_skill/create_skill/run_skill tools. default= False")
     parser.add_argument("--llm-timeout", type=int, default=DEFAULT_HTTP_TIMEOUT, help=f"HTTP timeout in seconds for LLM requests (reasoning models can be slow). default={DEFAULT_HTTP_TIMEOUT}")
     parser.add_argument("--tool-timeout", type=int, default=DEFAULT_TOOL_TIMEOUT, help=f"Timeout in seconds for a single tool call. default={DEFAULT_TOOL_TIMEOUT}")
     parser.add_argument("--max-context-tokens", type=int, default=None, help="Input-token budget before the conversation is compacted into a summary. This is the primary compaction trigger: it is compared against the projected size of the next request (the server-reported prompt tokens, plus an estimate for whatever was appended since) plus the output reserve (--max-tokens, or a default). Unset (default): derived from the model's context window minus the output reserve and a safety margin, falling back to a conservative window for unknown models. Lower it to compact sooner.")
+    parser.add_argument("--prompt-cut-tokens", type=int, default=0,
+                        help="Per-request prompt budget in estimated tokens; clips tool outputs and large messages. 0 (default) disables prompt cutting.")
+    parser.add_argument("--prompt-cut-mode", choices=prompt_cut.CUT_MODES,
+                        default=prompt_cut.DEFAULT_CUT_MODE,
+                        help="stable (default): clip each message once and keep earlier prompts byte-identical for vLLM prefix-cache reuse; sliding: re-clip tool outputs as they age (more recent detail, more cache misses).")
+    parser.add_argument("--prompt-cut-old-tool-chars", type=int,
+                        default=prompt_cut.DEFAULT_OLD_TOOL_CHARS,
+                        help=f"Keep at most this many characters of each old tool output per request. default={prompt_cut.DEFAULT_OLD_TOOL_CHARS}")
+    parser.add_argument("--prompt-cut-recent-tool-chars", type=int,
+                        default=prompt_cut.DEFAULT_RECENT_TOOL_CHARS,
+                        help=f"Keep at most this many characters of each recent tool output per request. default={prompt_cut.DEFAULT_RECENT_TOOL_CHARS}")
+    parser.add_argument("--prompt-cut-keep-tool-messages", type=int,
+                        default=prompt_cut.DEFAULT_KEEP_TOOL_MESSAGES,
+                        help=f"How many recent tool outputs are kept intact. default={prompt_cut.DEFAULT_KEEP_TOOL_MESSAGES}")
+    parser.add_argument("--verify-context-tokens", type=int, default=0,
+                        help="Token budget for the transcript included in plan/review/verify prompts. 0 (default) keeps the full transcript.")
+    parser.add_argument("--verify-command", action="append", default=None,
+                        help="Command to run in --allowed-dir before completion verification; its exit code and output are included as ground-truth evidence. Repeatable.")
+    parser.add_argument("--grounded-verify", action="store_true",
+                        help="Include recent tool outputs and a read-only git status/diff snapshot as ground-truth evidence in the completion verifier prompt.")
     parser.add_argument("--compaction-strategy", choices=compaction_mod.strategy_choices(),
                         default=compaction_mod.DEFAULT_COMPACTION_STRATEGY,
-                        help="How to compact history. summarise: summary only (default). predict-files: summary + re-read the files the model predicts it needs. predict-messages: summary + the original messages the model predicts are worth keeping.")
+                        help="How to handle history when it reaches the context budget. summarise: LLM summary only (default). predict-files: summary + re-read the files the model predicts it needs. predict-messages: summary + the original messages the model predicts are worth keeping. continuous_memory: no summary; keep an append-only log and page old turns out, with memory_search/memory_read/memory_tail tools.")
     parser.add_argument("-p","--plan", action="store_true", help="Enable plan mode: the agent keeps a CURRENT_PLAN.md (its step-by-step plan, marked finished when the goal is done) and CURRENT_GOAL.md (the user's latest instruction) in the session directory. Also changes how history compaction works.")
     parser.add_argument("--plan-strategy", choices=planning.PLAN_STRATEGIES, default=None,
                         help="Planning strategy (implies --plan when given). plan-verify2 (default): author a plan, verify with a machine-readable DONE/INCOMPLETE verdict and skip the final step on DONE. plan-verify: author a plan, review it, and keep the final step only when it calls a tool. plan-verify-step: same as plan-verify, but always run and keep one final step. open-plan: the agent maintains its own plan document in --allowed-dir/.mini and the loop does not author or review it.")
@@ -188,6 +220,12 @@ def parse_args():
     parser.add_argument("--tui", nargs="?", const="on", default="auto",
                         choices=("auto", "on", "off"),
                         help="Fixed-screen TUI: auto (default; only on a known TTY), on, or off. Includes history, scrolling, colours and Shift+Enter multiline input.")
+    parser.add_argument("--protocol", action="store_true",
+                        help="Run the headless NDJSON protocol on stdin/stdout (used by SuperAgent and other frontends).")
+    parser.add_argument("--list-sessions", action="store_true",
+                        help="Print a JSON list of stored sessions for --cache-dir and exit.")
+    parser.add_argument("--tools-dir", action="append", default=None,
+                        help="Load extra tool definitions from a Python file or directory of .py files. Repeatable; MINI_CODE_TOOLS_DIR is also honoured.")
 
     parser.add_argument("--all", action="store_true", help="Enable: --plan, --enable-subagents, --enable-shell, --skills, --auto-mode, --sudo, --background")
     parser.add_argument("--all-last", action="store_true", help="Enable: --plan, --enable-subagents, --enable-shell, --skills, --auto-mode, --sudo, --background, --load-last-session")
@@ -195,7 +233,34 @@ def parse_args():
                         help="The kitchen-sink behaviour preset: --plan with plan-verify2 and strict verification, --enable-shell/--enable-subagents/--skills/--sudo/--background, --auto-mode, --runtime-strategy prompt-change, --dynamic-todo-tracking, and the default nudge/compaction/timeouts/verbose/scratchpad values. It leaves the model, URL and API key untouched.")
 
     # Output verbosity
-    parser.add_argument("--verbose", action="store_true", help="Print the full, detailed output. Without it (default), only user/assistant turns, token usage and tool calls are shown.")
+    parser.add_argument("--display-mode", choices=("normal", "verbose", "collapsed"),
+                        default=None,
+                        help="How much of the agent's working is shown. normal (default): turns plus compact tool summaries; verbose: full tool details, notes and token usage; collapsed: one live workings line overwritten as work proceeds, then only the text output.")
+    parser.add_argument("--verbose", action="store_true", help="Alias for --display-mode verbose: print full, detailed output.")
+
+    # Fine-tuning / training-data export (reads the session's event log/history).
+    parser.add_argument("--export-training", type=str, metavar="SESSION",
+                        help="Export clean fine-tuning JSONL from a session directory or id and exit.")
+    parser.add_argument("--export-out", type=str, metavar="PATH",
+                        help="Output .jsonl path for --export-training (use '-' for stdout).")
+    parser.add_argument("--export-mode", choices=("auto", "exact", "transcript"),
+                        default="auto",
+                        help="Export source: exact request log (default when available) or reconstructed transcript.")
+    parser.add_argument("--export-include-aux", action="store_true",
+                        help="Include auxiliary LLM calls (plan/review/verify/compaction) in the export.")
+    parser.add_argument("--export-include-failed", action="store_true",
+                        help="Include failed/truncated/empty responses in the export.")
+    parser.add_argument("--export-exclude-compacted", action="store_true",
+                        help="Skip examples whose prompt context had been compacted.")
+    # Global model providers (providers.json).
+    parser.add_argument("--provider", default="",
+                        help="Use a named provider from providers.json for URL/model/API key.")
+    parser.add_argument("--providers-file", default=None,
+                        help="Path to providers.json (default: ~/.config/mini-code/providers.json).")
+    parser.add_argument("--list-providers", action="store_true",
+                        help="Print configured providers as JSON and exit.")
+    parser.add_argument("--export-materialize-images", action="store_true",
+                        help="Inline image attachments as data URIs in exported messages.")
 
     args = parser.parse_args()
 
@@ -226,6 +291,25 @@ def parse_args():
     if getattr(args, "strict_verify", False):
         args.plan = True
 
+    display_raw = getattr(args, "display_mode", None)
+    args._display_mode_explicit = (display_raw is not None) or bool(
+        getattr(args, "verbose", False))
+    if getattr(args, "verbose", False) and display_raw in (None, "normal"):
+        display_raw = "verbose"
+    args.display_mode = display_raw or "normal"
+    if args.display_mode not in ("normal", "verbose", "collapsed"):
+        args.display_mode = "normal"
+    args.verbose = args.display_mode == "verbose"
+
+    # Session-storage namespace (.mini-<name> + ~/.cache/mini-<name>): keeps
+    # benchmark/dev runs from sharing the resume pointer, skills dir and the
+    # session cache with the live session.
+    namespace = (getattr(args, "session_namespace", None)
+                 or os.environ.get("MINI_CODE_SESSION_NAMESPACE", ""))
+    if namespace:
+        persistence_mod.apply_session_namespace(namespace)
+    args.session_namespace = persistence_mod._clean_session_namespace(namespace)
+
     return args
 
 
@@ -249,6 +333,7 @@ def print_help(args, console=None):
         ("/history <n>", "show the full messages recorded for turn n"),
         ("/history last", "...for the most recent turn"),
         ("/plan", "show the current goal + plan (plan mode only)"),
+        ("/skills", "list the .mini skills available to this session"),
         ("/todo", "show the dynamic todo list (/todo clear empties it)"),
         ("/image <path>", "stage an image for the next message (/image clear)"),
         ("/context", "show how the context window is used (tokens + percentages)"),
@@ -361,6 +446,7 @@ _LOOP_INJECTED_USER_PREFIXES = (
     "Plan verification (from CURRENT_PLAN.md):",
     "Plan verification (open-plan):",
     "Image read from the task:",
+    "CONTINUOUS MEMORY CHECKPOINT",
 )
 
 
@@ -419,7 +505,7 @@ def maybe_compact(messages, server_url, model, api_key, llm_timeout, token_stats
                   history_index=0, token_limit=None, reserved_output_tokens=0,
                   current_tokens=None, plan_hook=None, console=None, preserve=(),
                   strategy=compaction_mod.DEFAULT_COMPACTION_STRATEGY,
-                  prediction_hook=None):
+                  prediction_hook=None, event_log=None):
     """Compact the conversation history once it no longer fits the context window.
 
     Long (especially auto-mode) sessions can overflow the model's context window.
@@ -490,41 +576,61 @@ def maybe_compact(messages, server_url, model, api_key, llm_timeout, token_stats
                  f"verbatim." if tail else "")
 
     try:
-        console.note(
-            f"Compacting the conversation: {plural(len(messages), 'message')} "
-            f"-> a summary ({reason}).{kept_note}", "warn")
-        summary_budget = min(
-            int(token_limit or MAX_SUMMARY_PROMPT_TOKENS),
-            MAX_SUMMARY_PROMPT_TOKENS)
-        summary_budget = max(
-            4_096,
-            summary_budget - int(reserved_output_tokens or 0)
-            - SUMMARY_PROMPT_HEADROOM_TOKENS)
-        try:
-            summary_prompt = prompts.compaction_prompt(
-                messages, max_tokens=summary_budget)
-        except Exception as exc:
-            summary_prompt = ""
+        use_summary = compaction_mod.uses_summary(strategy)
+        if use_summary:
             console.note(
-                f"Could not build the summary prompt: {exc}. Using the "
-                f"mechanical fallback summary.", "warn")
+                f"Compacting the conversation: {plural(len(messages), 'message')} "
+                f"-> a summary ({reason}).{kept_note}", "warn")
+        else:
+            console.note(
+                f"Paging the conversation to continuous memory: "
+                f"{plural(len(messages), 'message')} ({reason}).{kept_note}",
+                "warn")
 
-        # The summariser sometimes answers with nothing at all, or the request
-        # itself fails (network, a context-length 400). An empty/failed summary
-        # must never be mistaken for a successful compaction, but keeping the
-        # over-long transcript leaves every subsequent request over budget. So
-        # retry once, then fall back to a deterministic mechanical summary and
-        # still roll the segment over: compaction is the only thing that can
-        # recover an already-overflowing history.
         summary = ""
-        if summary_prompt:
-            for attempt in (1, 2):
-                compact_usage = None
-                console.start_thinking("compacting history")
-                try:
-                    reply, _, compact_usage, _ = utils.unpack_llm_result(
-                        utils.call_openai_server(
-                            [{"role": "user", "content": summary_prompt}],
+        if use_summary:
+            summary_budget = min(
+                int(token_limit or MAX_SUMMARY_PROMPT_TOKENS),
+                MAX_SUMMARY_PROMPT_TOKENS)
+            summary_budget = max(
+                4_096,
+                summary_budget - int(reserved_output_tokens or 0)
+                - SUMMARY_PROMPT_HEADROOM_TOKENS)
+            try:
+                summary_prompt = prompts.compaction_prompt(
+                    messages, max_tokens=summary_budget)
+            except Exception as exc:
+                summary_prompt = ""
+                console.note(
+                    f"Could not build the summary prompt: {exc}. Using the "
+                    f"mechanical fallback summary.", "warn")
+
+            # The summariser sometimes answers with nothing at all, or the request
+            # itself fails (network, a context-length 400). An empty/failed summary
+            # must never be mistaken for a successful compaction, but keeping the
+            # over-long transcript leaves every subsequent request over budget. So
+            # retry once, then fall back to a deterministic mechanical summary and
+            # still roll the segment over: compaction is the only thing that can
+            # recover an already-overflowing history.
+            if summary_prompt:
+                for attempt in (1, 2):
+                    compact_usage = None
+                    summary_messages = [{"role": "user", "content": summary_prompt}]
+                    request_id = None
+                    started = time.monotonic()
+                    if event_log is not None:
+                        try:
+                            request_id = event_log.log_llm_request(
+                                "compaction_summary", summary_messages,
+                                model=model, server_url=server_url,
+                                max_tokens=1024, temperature=0.0,
+                                timeout=llm_timeout, segment=history_index)
+                        except Exception:
+                            request_id = None
+                    console.start_thinking("compacting history")
+                    try:
+                        raw_result = utils.call_openai_server(
+                            summary_messages,
                             max_tokens=1024,
                             temperature=0.0,
                             model=model,
@@ -532,25 +638,49 @@ def maybe_compact(messages, server_url, model, api_key, llm_timeout, token_stats
                             api_key=api_key,
                             timeout=llm_timeout,
                             console=console,
-                        ))
-                except Exception as exc:
-                    console.note(f"Summariser call failed: {exc}", "warn")
-                    reply = ""
-                finally:
-                    console.stop_thinking()
+                        )
+                        reply, _, compact_usage, _ = utils.unpack_llm_result(
+                            raw_result)
+                        if request_id is not None:
+                            try:
+                                content, tool_calls, usage_r, reasoning = \
+                                    utils.unpack_llm_result(raw_result)
+                                ok = (usage_r is not None or content is not None)
+                                event_log.log_llm_response(
+                                    request_id, "compaction_summary",
+                                    content=content, tool_calls=tool_calls,
+                                    usage=usage_r, reasoning_content=reasoning,
+                                    ok=ok,
+                                    error=None if ok else "llm call failed",
+                                    duration_ms=(time.monotonic() - started) * 1000.0)
+                            except Exception:
+                                pass
+                    except Exception as exc:
+                        if request_id is not None:
+                            try:
+                                event_log.log_llm_response(
+                                    request_id, "compaction_summary", ok=False,
+                                    error=f"{type(exc).__name__}: {exc}",
+                                    duration_ms=(time.monotonic() - started) * 1000.0)
+                            except Exception:
+                                pass
+                        console.note(f"Summariser call failed: {exc}", "warn")
+                        reply = ""
+                    finally:
+                        console.stop_thinking()
 
-                accumulate_usage(token_stats, compact_usage)
-                summary = (reply or "").strip()
-                if summary:
-                    break
-                if attempt == 1:
-                    console.note("The summariser returned an empty summary; retrying once.", "warn")
+                    accumulate_usage(token_stats, compact_usage)
+                    summary = (reply or "").strip()
+                    if summary:
+                        break
+                    if attempt == 1:
+                        console.note("The summariser returned an empty summary; retrying once.", "warn")
 
-        if not summary:
-            summary = compaction_mod.fallback_summary(messages)
-            console.note(
-                "The summariser did not return usable text; using a mechanical "
-                "fallback summary so the history still shrinks.", "warn")
+            if not summary:
+                summary = compaction_mod.fallback_summary(messages)
+                console.note(
+                    "The summariser did not return usable text; using a mechanical "
+                    "fallback summary so the history still shrinks.", "warn")
 
         system_content = messages[0]["content"] if messages and messages[0].get("role") == "system" else ""
         compacted = []
@@ -560,14 +690,16 @@ def maybe_compact(messages, server_url, model, api_key, llm_timeout, token_stats
         # ``--agent-md`` preamble is inserted as a user turn) are re-added
         # verbatim, before the summary, so a rollover cannot summarise them away.
         compacted.extend(dict(message) for message in (preserve or ()))
-        compacted.append({
-            "role": "user",
-            "content": f"Here is a summary of our earlier conversation so far:\n{summary}",
-        })
+        if use_summary:
+            compacted.append({
+                "role": "user",
+                "content": f"Here is a summary of our earlier conversation so far:\n{summary}",
+            })
 
-        # Strategy-specific context goes right after the summary and before the
-        # plan and the in-flight turn: system, summary, predicted tools/messages,
-        # plan, current instruction.
+        # Strategy-specific context goes right after the summary (or replaces it
+        # for no-summary strategies like continuous_memory) and before the plan
+        # and the in-flight turn.
+        extra = []
         if strategy and strategy != compaction_mod.SUMMARISE and prediction_hook is not None:
             context = compaction_mod.CompactionContext(
                 summary=summary, messages=messages, tail=tail,
@@ -581,7 +713,11 @@ def maybe_compact(messages, server_url, model, api_key, llm_timeout, token_stats
                     f"Could not apply compaction strategy {strategy!r}: {exc}. "
                     f"Keeping the summary alone.", "warn")
                 extra = []
-            compacted.extend(dict(message) for message in extra)
+        if not use_summary and not extra:
+            # No session hook supplied (e.g. a direct maybe_compact() call):
+            # still leave the model a deterministic pointer at the log.
+            extra = [continuous_memory_mod.checkpoint_message()]
+        compacted.extend(dict(message) for message in extra)
 
         # The turn in flight has to survive the rollover. Compaction runs at the
         # *start* of a step, so ``messages`` normally ends with the user message
@@ -600,30 +736,94 @@ def maybe_compact(messages, server_url, model, api_key, llm_timeout, token_stats
         # wired in only when the caller runs under plan mode; otherwise
         # compaction degrades to a plain summary. It is also handed the tail so
         # it can restate the *real* instruction rather than the summary text.
+        pre_plan_count = len(compacted)
         if plan_hook is not None:
             plan_hook(compacted, tail)
+        plan_added = max(len(compacted) - pre_plan_count, 0)
 
         # ... and only then the live turn, so the user's actual instruction
         # reads as the most recent thing the model has to act on.
         compacted.extend(tail)
+
+        if event_log is not None:
+            try:
+                sources = []
+                if system_content:
+                    sources.append("system")
+                sources.extend(["preserved"] * len(preserve or ()))
+                if use_summary:
+                    sources.append("compaction_summary")
+                if not use_summary:
+                    # No-summary rollovers carry their deterministic checkpoint
+                    # in ``extra`` (see the fallback above), so it must not be
+                    # counted twice ahead of ``extra``.
+                    extra_source = "compaction_checkpoint"
+                elif strategy == compaction_mod.PREDICT_FILES:
+                    extra_source = "compaction_predicted_files"
+                elif strategy == compaction_mod.PREDICT_MESSAGES:
+                    extra_source = "compaction_predicted_messages"
+                else:
+                    extra_source = "compaction_extra"
+                sources.extend([extra_source] * len(extra))
+                sources.extend(["plan"] * plan_added)
+                sources.extend(["kept_tail"] * len(tail))
+                if len(sources) != len(compacted):
+                    # Keep provenance aligned with the actual compacted list.
+                    sources = (sources + ["unknown"] * len(compacted))[
+                        :len(compacted)]
+                message_hashes = event_log.record_messages(compacted)
+                event_log.emit(
+                    "compaction",
+                    old_segment=history_index,
+                    new_segment=history_index + 1,
+                    strategy=strategy,
+                    reason=reason,
+                    old_message_count=len(messages),
+                    new_message_count=len(compacted),
+                    summary_sha256=(event_log.put_blob(summary)
+                                    if use_summary else None),
+                    summary_chars=len(summary),
+                    preserved_count=len(preserve or ()),
+                    extra_count=len(extra),
+                    plan_message_count=plan_added,
+                    kept_tail_count=len(tail),
+                    message_hashes=message_hashes,
+                    message_sources=sources,
+                )
+            except Exception:
+                pass
 
         # What the user is shown has to answer the three questions a rollover
         # raises: *what* was folded away (the summary itself), *how much* (the
         # closing segment's message count, and what the new one starts with),
         # and *where it went* (which segment file was closed and which was
         # started).
-        console.note(f"Summary preview: {utils.oneline(summary, 120)}", "warn")
-        kept = (f"summary + {plural(len(tail), 'kept message')}" if tail
-                else "summary only")
+        if use_summary:
+            console.note(f"Summary preview: {utils.oneline(summary, 120)}", "warn")
+            kept = (f"summary + {plural(len(tail), 'kept message')}" if tail
+                    else "summary only")
+        else:
+            console.note(
+                "Continuous memory checkpoint: older entries stay in the log "
+                "and can be read with memory_search / memory_read.", "warn")
+            kept = (f"checkpoint + {plural(len(tail), 'kept message')}" if tail
+                    else "checkpoint only")
         # Phrased as "old segment -> new segment" rather than "N messages -> M
         # messages": the replacement can be *longer* than what it replaced (a
         # system prompt, the summary and the kept turn), and a bare pair of
         # counts that sometimes grows reads like a bug.
-        console.note(
-            f"Compacted history_{history_index}.json "
-            f"({plural(len(messages), 'message')}) into a summary; "
-            f"history_{history_index + 1}.json now starts with "
-            f"{plural(len(compacted), 'message')} ({kept}).", "warn")
+        if use_summary:
+            console.note(
+                f"Compacted history_{history_index}.json "
+                f"({plural(len(messages), 'message')}) into a summary; "
+                f"history_{history_index + 1}.json now starts with "
+                f"{plural(len(compacted), 'message')} ({kept}).", "warn")
+        else:
+            console.note(
+                f"Paged history_{history_index}.json "
+                f"({plural(len(messages), 'message')}) to continuous memory; "
+                f"history_{history_index + 1}.json now starts with "
+                f"{plural(len(compacted), 'message')} ({kept}).", "warn")
         # A new segment (history_index + 1) is started on compaction: the
         # compacted messages are its snapshot, and every later turn appends
         # to it. The caller records a single high-level 'summary' turn for
@@ -710,6 +910,19 @@ def build_console(args):
     return (tui_mod.TuiConsole() if use_tui else ui.console), mode
 
 
+def _stamp_message(message):
+    """Record when a message entered the transcript.
+
+    Persisted with the message, so a resumed session (and any client reading
+    the exported transcript, e.g. SuperAgent over SSH) can show when each turn
+    happened. Never sent to the model: ``utils`` drops it when building the
+    request payload.
+    """
+    if isinstance(message, dict) and "created_at" not in message:
+        message["created_at"] = time.time()
+    return message
+
+
 class AgentSession:
     """A single interactive agent session.
 
@@ -729,7 +942,9 @@ class AgentSession:
         if settings is None:
             self.settings.apply_to_args(args)
         self.allowed_dir = os.path.abspath(args.allowed_dir)
-        self.cache_dir = args.cache_dir if args.cache_dir else DEFAULT_CACHE_LOCATION
+        self.full_file_access = bool(getattr(args, "full_file_access", False))
+        self.cache_dir = (args.cache_dir if args.cache_dir
+                          else persistence_mod.DEFAULT_CACHE_LOCATION)
 
         # Mint the session id eagerly: the startup banner is printed *before* the
         # resume offer is answered, so it must be able to name the session that
@@ -739,12 +954,24 @@ class AgentSession:
         self.unique_id = generate_unique_id()
         self.session_dir = os.path.join(self.cache_dir, self.unique_id)
         self.started_at = time.monotonic()
+        # Session-scoped permission exceptions granted by protocol "always"
+        # responses. Never persisted and never turned into global sudo mode.
+        self.session_allowed_tools = set()
+        self.tool_provider_errors = []
 
         self.tui_mode = tui_mod.tui_mode(getattr(args, "tui", "auto"))
         if console is None:
             console, _mode = build_console(args)
         self.console = console
-        self.console.verbose = getattr(args, "verbose", False)
+        display_mode = getattr(args, "display_mode", None)
+        if display_mode not in ("normal", "verbose", "collapsed"):
+            display_mode = ("verbose" if getattr(args, "verbose", False)
+                            else "normal")
+        self.display_mode = display_mode
+        args.display_mode = display_mode
+        args.verbose = display_mode == "verbose"
+        self.console.display_mode = display_mode
+        self.console.verbose = display_mode == "verbose"
 
         # LLM / server configuration.
         self.server_url = f"{args.url}"
@@ -779,6 +1006,10 @@ class AgentSession:
         self.dynamic_todo_tracking = bool(
             getattr(args, "dynamic_todo_tracking", False))
         self.todo_store = None
+        # Continuous-memory log/cursor (initialized lazily once a session
+        # directory and the compaction strategy are known).
+        self._memory_log = None
+        self._memory_cursor = 0
 
         self._register_tools(args)
 
@@ -822,6 +1053,13 @@ class AgentSession:
         self._runtime_pending_replan = False
         self._last_tool_result_text = ""
         self._turn_goal = ""
+        # Persisted-clipping memory for --prompt-cut-mode stable: id(message)
+        # -> exact content sent for that message. Keeping it per session lets
+        # later requests extend the prompt without rewriting earlier tokens.
+        self._prompt_cut_state = {}
+        # Size and shape of the most recent cut request, for protocol state,
+        # /context and the event log. None while prompt cutting is off.
+        self._last_prompt_cut = None
         self._pending_images = []
 
         self.scratchpad = bool(getattr(self.args, "scratchpad", False))
@@ -844,6 +1082,14 @@ class AgentSession:
         # False until start_new_session/restore_previous_session has produced
         # a real session. shutdown() must not try to persist an unstarted one.
         self._session_started = False
+
+        # Append-only event log + content-addressed blobs (training/audit data).
+        # Created once the session directory is chosen; never required for the
+        # loop to work (write failures are swallowed by EventLog).
+        self.event_log = None
+        self._event_log_ready = False
+        self._suppress_message_events = False
+        self._last_llm_request_id = None
 
         # Token accounting. ``token_stats`` covers the *current history
         # segment* and is reset when compaction rolls over to a new one;
@@ -1011,6 +1257,9 @@ class AgentSession:
         self.summary = []
 
         self.messages = self._build_initial_messages()
+        self._memory_log = None
+        self._memory_cursor = 0
+        self._memory_sync()
 
         save_history(self.messages, self.cache_dir, self.unique_id, self.history_index)
         save_summary(self.summary, self.cache_dir, self.unique_id)
@@ -1021,6 +1270,10 @@ class AgentSession:
         # Record this session in --allowed-dir/.mini so a later
         # --load-last-session (or the interactive resume offer) can find it.
         self._save_last_session_pointer()
+        self.event_log = event_log_mod.EventLog(
+            self.session_dir, secrets=[self.api_key])
+        self._emit_session_start(restored=False)
+        write_session_info(self)
         self._session_started = True
 
 
@@ -1094,8 +1347,22 @@ class AgentSession:
                 self._register_tools(self.args)
             self._prepare_agent_files()
             self.messages = restored
+            self._prompt_cut_state = {}
+            self._last_prompt_cut = None
+            self._memory_log = None
+            self._memory_cursor = 0
             self.summary = records
             self.history_index = int(loaded_index)
+            if self._repair_dangling_tool_calls():
+                try:
+                    save_history(self.messages, self.cache_dir,
+                                 self.unique_id, self.history_index)
+                except Exception:
+                    pass
+            # Baseline the continuous-memory log while the transcript still
+            # matches the restored history, so the first new message after a
+            # restore is logged instead of skipped by a lazy baseline.
+            self._memory_sync()
             # A restored transcript may already contain an --agent-md user turn,
             # but the *content* is not stored anywhere else: reload the file (if
             # it is still configured) so a later compaction can re-inject it
@@ -1117,11 +1384,15 @@ class AgentSession:
             self._restore_usage_if_available(restore_directory)
             self.restored_session = True
             self._session_started = True
+            self.event_log = event_log_mod.EventLog(
+                self.session_dir, secrets=[self.api_key])
+            self._emit_session_start(restored=True)
 
             # Continuing a session in place makes it the latest one again: keep
             # the pointer aimed at it so a later --load-last-session finds the
             # conversation the user is actually working in.
             self._save_last_session_pointer()
+            write_session_info(self)
             return True
         except Exception as e:
             self.console.note(f"{prefix}: {e}", "error")
@@ -1147,7 +1418,14 @@ class AgentSession:
         self.last_prompt_tokens = 0
         self.last_prompt_message_count = 0
         self._persistent_messages = []
+        self._prompt_cut_state = {}
+        self._memory_log = None
+        self._memory_cursor = 0
+        self._last_prompt_cut = None
         self.restored_session = False
+        self.event_log = None
+        self._event_log_ready = False
+        self._suppress_message_events = False
         return False
 
     def _resolve_model(self, args):
@@ -1194,30 +1472,27 @@ class AgentSession:
             never accept an arbitrary path from the model and are usable even
             without --enable-shell.
         """
+        from . import tool_registry as registry_mod
         forbidden = None if args.enable_shell else tools.shell_tools
         # A sub-agent narrows the nested session by setting ``allowed_tools``
         # on its child args. It must be applied to BOTH the schemas offered to
         # the model and the dispatch table: filtering only the system-prompt
         # text (as this used to) left every base tool callable.
         allowed_tools = getattr(args, "allowed_tools", None)
-        self.tools_dict = tools.util_get_tools_dict(
-            allowed_tools=allowed_tools, forbidden_tools=forbidden)
-        self.llm_tools = tools.util_get_tools(
-            allowed_tools=allowed_tools, forbidden_tools=forbidden)
+        registry = registry_mod.ToolRegistry()
+        registry.add_functions(tools.util_get_tools_dict(), source="builtin")
 
         self.enable_subagents = bool(getattr(args, "enable_subagents", False))
         self.subagents_registry = subagents.get_registry() if self.enable_subagents else {}
-        for sa in self.subagents_registry.values():
-            self.llm_tools.append(sa.tool_schema())
-            self.tools_dict[sa.name] = {"function": None, "description": sa.description, "subagent": True}
 
         self.enable_skills = bool(getattr(args, "enable_skills", False))
         if self.enable_skills:
             # list/create/run_skill + the scoped read/write_skill_file tools.
-            self.tools_dict.update(skills.get_skills_tools_dict(self.allowed_dir))
-            self.llm_tools.extend(skills.get_skills_tools(self.allowed_dir))
-            self.tools_dict.update(skills.get_skills_file_tools_dict(self.allowed_dir))
-            self.llm_tools.extend(skills.get_skills_file_tools(self.allowed_dir))
+            registry.add_functions(
+                skills.get_skills_tools_dict(self.allowed_dir), source="skills")
+            registry.add_functions(
+                skills.get_skills_file_tools_dict(self.allowed_dir),
+                source="skills")
 
         # Background tasks are opt-in: --background (or --all) plus shell
         # execution or sub-agents. A background session (a sub-agent child)
@@ -1227,9 +1502,10 @@ class AgentSession:
             and not getattr(self, "background_mode", False)
             and (shell_execution_enabled(args) or self.enable_subagents))
         if self.enable_background:
-            self.tools_dict.update(background_mod.background_tools_dict(
-                self.background_tasks, self._run_background_subagent))
-            self.llm_tools.extend(background_mod.background_tools())
+            registry.add_functions(
+                background_mod.background_tools_dict(
+                    self.background_tasks, self._run_background_subagent),
+                source="background")
 
         # Structured dynamic todo tracking is orthogonal to plan mode, shell
         # and the scratchpad. Its store lives in the session cache, not the
@@ -1241,12 +1517,40 @@ class AgentSession:
             if self.todo_store is None or self.todo_store.path != expected:
                 self.todo_store = todos_mod.TodoStore(self.session_dir)
             todo_functions = todos_mod.todo_functions(self.todo_store)
-            self.tools_dict.update(
-                tools.util_get_tools_dict(functions=todo_functions))
-            self.llm_tools.extend(
-                tools.util_get_tools(functions=todo_functions))
+            registry.add_functions(todo_functions, source="todos")
         else:
             self.todo_store = None
+
+        # Continuous memory exposes read-only retrieval tools whenever the
+        # ``continuous_memory`` compaction strategy is selected. Registering
+        # them from turn 0 keeps the tool-schema prefix stable across rollovers.
+        if getattr(self, "compaction_strategy",
+                   getattr(args, "compaction_strategy",
+                           compaction_mod.DEFAULT_COMPACTION_STRATEGY)) == \
+                compaction_mod.CONTINUOUS_MEMORY:
+            memory_functions = continuous_memory_mod.memory_functions(
+                self._memory_tool_store)
+            registry.add_functions(memory_functions, source="continuous_memory")
+
+        # Register sub-agents as normal registry tools so allowed/forbidden
+        # filtering applies uniformly (no separate schema bypass).
+        for sa in self.subagents_registry.values():
+            schema = sa.tool_schema().get("function", {}).get("parameters")
+            try:
+                registry.register_object(
+                    sa.name, sa.description, parameters=schema,
+                    source="subagent", subagent=True)
+            except ValueError as exc:
+                registry.errors.append(str(exc))
+                self.console.note(f"Sub-agent tool: {exc}", "warn")
+
+        # External tool providers (--tools-dir / MINI_CODE_TOOLS_DIR).
+        self.tool_provider_errors = registry_mod.load_external_tools(
+            registry, args, console=self.console)
+        self.tool_registry = registry
+
+        self.tools_dict, self.llm_tools = registry.materialize(
+            allowed_tools=allowed_tools, forbidden_tools=forbidden)
 
 
     def _prepare_agent_files(self):
@@ -1290,6 +1594,12 @@ class AgentSession:
                             if self.scratchpad else None),
             open_plan_path=open_plan_path,
             todo_path=todo_path,
+            continuous_memory=(getattr(
+                self, "compaction_strategy",
+                getattr(self.args, "compaction_strategy",
+                        compaction_mod.DEFAULT_COMPACTION_STRATEGY))
+                == compaction_mod.CONTINUOUS_MEMORY),
+            full_file_access=bool(getattr(self, "full_file_access", False)),
         )
 
     def _build_initial_messages(self):
@@ -1690,10 +2000,43 @@ class AgentSession:
                 f"Could not persist the rewind ({e}); the session is unchanged.", "error")
             return False
 
+        archived = {}
+        trimmed_tail_sha = None
+        if self.event_log is not None and self._event_log_ready:
+            try:
+                if trailing:
+                    trimmed = full_segment[index + 1:]
+                    trimmed_tail_sha = self.event_log.put_blob(trimmed)
+                for seg_index in history_segment_indices(self.session_dir):
+                    if seg_index > target_index:
+                        segment_messages = self._load_segment(seg_index)
+                        if segment_messages is not None:
+                            archived[str(seg_index)] = \
+                                self.event_log.put_blob(segment_messages)
+            except Exception:
+                archived = {}
+
         removed = delete_segments_above(self.session_dir, target_index,
                                         console=self.console)
 
+        if self.event_log is not None and self._event_log_ready:
+            try:
+                self.event_log.emit(
+                    "reset", target_turn=keep_count,
+                    target_segment=target_index, target_index=index,
+                    kept_message_count=len(messages),
+                    removed_files=list(removed or []),
+                    archived_segment_blobs=archived,
+                    trimmed_tail_sha256=trimmed_tail_sha)
+            except Exception:
+                pass
+
         self.messages = messages
+        self._prompt_cut_state = {}
+        self._last_prompt_cut = None
+        # Keep the append-only log intact (it is the full journal), but do not
+        # re-append restored messages that are already logged.
+        self._memory_cursor = len(self.messages)
         self.history_index = target_index
         self.summary = new_summary
         self.token_stats = load_usage_segment(self.session_dir, target_index)
@@ -1767,12 +2110,14 @@ class AgentSession:
         ))
         if self.restored_session:
             session_line += f"{sep}[restored]"
+        access = (f"{sep}full access: on"
+                  if getattr(self, "full_file_access", False) else "")
         lines = [
             session_line,
             f"model: {oneline(self.model or '(auto)', 56)}",
             f"server: {oneline(self.server_url, 56)}",
             f"dir: {oneline(self.allowed_dir, 56)}",
-            sep.join((f"permissions: {permission}", f"shell: {shell}")),
+            sep.join((f"permissions: {permission}", f"shell: {shell}")) + access,
             sep.join((f"compaction: {self.compaction_strategy}",
                       f"planning: {planning}")),
         ]
@@ -1819,6 +2164,12 @@ class AgentSession:
         if shell_execution_enabled(self.args):
             self.console.announce_shell(
                 prompts_disabled=sudo_disables_prompts(self.args))
+
+        if getattr(self, "full_file_access", False):
+            self.console.note(
+                "Full File Access Mode enabled: file tools and shell working "
+                "directories may access paths outside --allowed-dir.",
+                "warn")
 
         # --sudo hands the agent unattended control, so make that impossible to miss.
         if sudo_disables_prompts(self.args):
@@ -2059,11 +2410,16 @@ class AgentSession:
         ``--runtime-strategy`` may inject a recovery prompt after repeated tool
         failures, and ``prompt-change-plan`` then starts a fresh plan.
         """
-        self.messages.append({"role": "user", "content": user_input})
+        if self._repair_dangling_tool_calls():
+            self.console.note(
+                "Repaired an interrupted tool call in history.", "warn")
+        user_message = {"role": "user", "content": user_input}
         if self._pending_images:
-            content = media.user_content(user_input, self._pending_images)
-            self.messages[-1]["content"] = content
+            user_message["content"] = media.user_content(
+                user_input, self._pending_images)
             self._pending_images = []
+        self._append_message(user_message, "user")
+        self.console.pause_point()
         self._text_only_nudges = 0
         verify_pending_action = False
         self._runtime_prompts_this_turn = 0
@@ -2109,8 +2465,8 @@ class AgentSession:
                 self.console.note(
                     "The model stopped without a tool call; asking it to "
                     "continue before reviewing the plan.", "info")
-                self.messages.append({"role": "user",
-                                      "content": TEXT_ONLY_NUDGE})
+                self._append_message({"role": "user",
+                                      "content": TEXT_ONLY_NUDGE}, "nudge")
                 self._persist()
                 continue
             if (not self.plan_mode or skip_plan):
@@ -2147,10 +2503,10 @@ class AgentSession:
                     label = ("Plan verification (open-plan):"
                              if self.plan_strategy == planning.OPEN_PLAN
                              else "Plan verification (from CURRENT_PLAN.md):")
-                    self.messages.append({
+                    self._append_message({
                         "role": "user",
                         "content": label + "\n%s" % summary.strip(),
-                    })
+                    }, "plan_verify")
                     self._persist()
                 verify_pending_action = True
                 continue
@@ -2167,6 +2523,259 @@ class AgentSession:
             self._persist()
             if not should_continue:
                 return
+
+    # -- event log (sidecar for audit / training-data export) --------------
+
+    def _event_settings_snapshot(self):
+        values = {}
+        for spec in settings_mod.SPECS:
+            if spec.attr == "api_key":
+                continue
+            values[spec.name] = self.settings.values.get(spec.attr,
+                                                          spec.default)
+        values["api_key_present"] = bool(self.api_key)
+        return values
+
+    def _event_features(self):
+        return {
+            "model": self.model,
+            "server_url": self.server_url,
+            "allowed_dir": self.allowed_dir,
+            "full_file_access": bool(getattr(self, "full_file_access", False)),
+            "plan_mode": bool(getattr(self, "plan_mode", False)),
+            "plan_strategy": getattr(self, "plan_strategy", None),
+            "compaction_strategy": getattr(self, "compaction_strategy", None),
+            "strict_verify": bool(getattr(self, "strict_verify", False)),
+            "allow_nudge": bool(getattr(self, "allow_nudge", False)),
+            "nudge_limit": getattr(self, "nudge_limit", None),
+            "runtime_strategy": getattr(self, "runtime_strategy", None),
+            "enable_shell": shell_execution_enabled(self.args),
+            "enable_subagents": bool(getattr(self, "enable_subagents", False)),
+            "enable_skills": bool(getattr(self, "enable_skills", False)),
+            "enable_background": bool(getattr(self, "enable_background", False)),
+            "dynamic_todo_tracking": bool(
+                getattr(self, "dynamic_todo_tracking", False)),
+            "scratchpad": bool(getattr(self, "scratchpad", False)),
+            "auto_mode": bool(getattr(self.args, "auto_mode", False)),
+            "sudo": sudo_disables_prompts(self.args),
+            "ask_permission": bool(getattr(self.args, "ask_permission", False)),
+            "verbose": bool(getattr(self.args, "verbose", False)),
+            "display_mode": getattr(self, "display_mode",
+                                    getattr(self.args, "display_mode", "normal")),
+            "temperature": getattr(self.args, "temperature", None),
+            "max_tokens": getattr(self.args, "max_tokens", None),
+            "max_context_tokens": getattr(self.args, "max_context_tokens", None),
+            "allowed_tools": getattr(self.args, "allowed_tools", None),
+        }
+
+    def _event_config_fields(self):
+        if self.event_log is None:
+            return {}
+        tools = getattr(self, "llm_tools", []) or []
+        tools_sha = self.event_log.put_blob(tools)
+        tool_names = [((tool.get("function") or {}).get("name"))
+                      for tool in tools if isinstance(tool, dict)]
+        system_prompt = ""
+        messages = getattr(self, "messages", None) or []
+        if messages and isinstance(messages[0], dict) \
+                and messages[0].get("role") == "system":
+            system_prompt = messages[0].get("content") or ""
+        return {
+            "settings": self._event_settings_snapshot(),
+            "features": self._event_features(),
+            "tools_sha256": tools_sha,
+            "tool_names": [name for name in tool_names if name],
+            "system_prompt_sha256": (
+                self.event_log.put_blob(system_prompt)
+                if system_prompt else None),
+        }
+
+    def _emit_session_start(self, restored=False):
+        if self.event_log is None:
+            return
+        from . import __version__ as version
+        fields = {
+            "session_id": self.unique_id,
+            "mini_code_version": version,
+            "restored": bool(restored),
+            "history_index": getattr(self, "history_index", 0),
+        }
+        try:
+            prior_events = event_log_mod.load_events(self.session_dir)
+            has_messages = any(
+                event.get("type") == "message" for event in prior_events)
+            fields.update(self._event_config_fields())
+            self.event_log.emit("session_start", **fields)
+            self._event_log_ready = True
+            # Backfill message provenance for legacy/restored sessions only
+            # when the log has no message events yet (avoid duplicates).
+            if not restored or not has_messages:
+                persistent = {id(m) for m in self._persistent_messages}
+                for index, message in enumerate(self.messages):
+                    if not isinstance(message, dict):
+                        continue
+                    if message.get("role") == "system":
+                        source = "system"
+                    elif id(message) in persistent:
+                        source = "agent_md"
+                    elif message.get("role") == "user":
+                        text = media.content_text(
+                            message.get("content") or "").lstrip()
+                        if text.startswith(
+                                "Here is a summary of our earlier conversation"):
+                            source = "compaction_summary"
+                        elif _is_loop_injected(message):
+                            source = "loop_injected"
+                        else:
+                            source = "user"
+                    else:
+                        source = message.get("role", "unknown")
+                    self._log_message_at(index, message, source)
+        except Exception:
+            pass
+
+    def _log_message_at(self, index, message, source, **meta):
+        if not (self.event_log is not None and self._event_log_ready):
+            return
+        if self._suppress_message_events:
+            return
+        try:
+            sha = self.event_log.record_message(message)
+            self.event_log.emit(
+                "message", source=str(source), message_sha256=sha,
+                segment=getattr(self, "history_index", 0),
+                index=int(index), role=message.get("role"), **meta)
+        except Exception:
+            pass
+
+    def _append_message(self, message, source="unknown", **meta):
+        self.messages.append(_stamp_message(message))
+        self._log_message_at(len(self.messages) - 1, message, source, **meta)
+        return message
+
+    def _log_tool_call(self, call_id, name, params):
+        if not (self.event_log is not None and self._event_log_ready):
+            return
+        if self._suppress_message_events:
+            return
+        try:
+            self.event_log.emit(
+                "tool_call", call_id=call_id or "", name=name or "",
+                params=params if isinstance(params, dict) else {})
+        except Exception:
+            pass
+
+    def _log_tool_result(self, call_id, name, params, result, duration_ms):
+        if not (self.event_log is not None and self._event_log_ready):
+            return
+        if self._suppress_message_events:
+            return
+        try:
+            text = "" if result is None else str(result)
+            ok = not text.startswith(("Error", "User denied",
+                                      "Command refused", "Refused"))
+            self.event_log.emit(
+                "tool_result", call_id=call_id or "", name=name or "",
+                params=params if isinstance(params, dict) else {},
+                ok=ok, result_chars=len(text),
+                result_sha256=__import__("hashlib").sha256(
+                    text.encode("utf-8", "replace")).hexdigest(),
+                duration_ms=round(float(duration_ms or 0.0), 1))
+        except Exception:
+            pass
+
+    def _log_permission(self, name, params_str, shell_cmd, tier, reason,
+                        granted):
+        if not (self.event_log is not None and self._event_log_ready):
+            return
+        try:
+            self.event_log.emit(
+                "permission", name=name or "", params_text=params_str or "",
+                shell_cmd=shell_cmd, tier=tier, reason=reason,
+                granted=bool(granted))
+        except Exception:
+            pass
+
+    def _log_settings_change(self, old_snapshot, old_model, old_server_url,
+                             old_api_key_present):
+        if not (self.event_log is not None and self._event_log_ready):
+            return
+        try:
+            if self.api_key:
+                self.event_log.add_secret(self.api_key)
+            new_snapshot = self._event_settings_snapshot()
+            changes = {}
+            keys = set(old_snapshot or {}) | set(new_snapshot or {})
+            for key in sorted(keys):
+                if key == "api_key_present":
+                    continue
+                before = (old_snapshot or {}).get(key)
+                after = new_snapshot.get(key)
+                if before != after:
+                    changes[key] = {"old": before, "new": after}
+            fields = {
+                "changes": changes,
+                "api_key_changed": bool(old_api_key_present)
+                != bool(self.api_key),
+                "model_before": old_model,
+                "model_after": self.model,
+                "server_url_before": old_server_url,
+                "server_url_after": self.server_url,
+            }
+            fields.update(self._event_config_fields())
+            self.event_log.emit("settings_change", **fields)
+        except Exception:
+            pass
+
+    def _call_llm(self, purpose, messages, **kwargs):
+        """Call the model server and log the exact request/response."""
+        # ``event_extra`` describes the request to the event log only; it is
+        # not an argument of the underlying OpenAI-compatible call.
+        event_extra = kwargs.pop("event_extra", None)
+        request_id = None
+        started = time.monotonic()
+        if self.event_log is not None and self._event_log_ready:
+            try:
+                request_id = self.event_log.log_llm_request(
+                    purpose, messages,
+                    model=kwargs.get("model"),
+                    server_url=kwargs.get("server_url"),
+                    temperature=kwargs.get("temperature"),
+                    max_tokens=kwargs.get("max_tokens"),
+                    timeout=kwargs.get("timeout"),
+                    tools=kwargs.get("tools"),
+                    segment=getattr(self, "history_index", None),
+                    extra=event_extra)
+            except Exception:
+                request_id = None
+        self._last_llm_request_id = request_id
+        try:
+            result = utils.call_openai_server(messages, **kwargs)
+        except BaseException as exc:
+            if request_id is not None:
+                try:
+                    self.event_log.log_llm_response(
+                        request_id, purpose, ok=False,
+                        error=f"{type(exc).__name__}: {exc}",
+                        duration_ms=(time.monotonic() - started) * 1000.0)
+                except Exception:
+                    pass
+            raise
+        if request_id is not None:
+            try:
+                content, tool_calls, usage, reasoning = \
+                    utils.unpack_llm_result(result)
+                ok = (usage is not None or content is not None
+                      or bool(tool_calls))
+                self.event_log.log_llm_response(
+                    request_id, purpose,
+                    content=content, tool_calls=tool_calls, usage=usage,
+                    reasoning_content=reasoning, ok=ok,
+                    error=None if ok else "llm call failed",
+                    duration_ms=(time.monotonic() - started) * 1000.0)
+            except Exception:
+                pass
+        return result
 
     def _save_settings(self):
         """Persist the effective settings into this session's cache folder."""
@@ -2207,7 +2816,8 @@ class AgentSession:
         is self-contained and easy to inspect or resume. A final record is left
         even on a mid-run failure (the seeded goal is marked finished).
         """
-        self.messages.append({"role": "user", "content": initial_task})
+        self._append_message(
+            {"role": "user", "content": initial_task}, "user")
         # Seed the goal up front so the child keeps a self-contained record in
         # its own cache dir (a sub-agent always records a goal, independent of
         # the parent's --plan flag). We use the child's own plan_manager here so
@@ -2262,6 +2872,167 @@ class AgentSession:
             return
         self.plan_manager.write_goal(stripped)
 
+    def _verify_context_tokens(self):
+        """Token budget for transcripts embedded in plan/review/verify prompts."""
+        raw = getattr(self.args, "verify_context_tokens", 0)
+        try:
+            raw = int(raw)
+        except (TypeError, ValueError):
+            raw = 0
+        return raw if raw > 0 else None
+
+    def _prompt_cut_budget(self):
+        """Per-request prompt budget in estimated tokens (0 disables cutting)."""
+        raw = getattr(self.args, "prompt_cut_tokens", 0) or 0
+        try:
+            raw = int(raw)
+        except (TypeError, ValueError):
+            return 0
+        return max(0, raw)
+
+    def _prompt_cut_stats(self, budget, mode, request_messages):
+        """Describe how much the request copy shrank, for state/logging.
+
+        ``request_messages`` is the cut copy that is about to be sent; the
+        persisted ``self.messages`` is untouched, so comparing the two is what
+        tells a protocol client (or the event log) how big the real request was
+        as opposed to the full-transcript estimate.
+        """
+        stats = {"budget": int(budget), "mode": str(mode)}
+        try:
+            before = tokens_mod.estimate_messages_tokens(self.messages)
+            after = tokens_mod.estimate_messages_tokens(request_messages)
+        except Exception:
+            return stats
+        clipped = sum(
+            1 for original, sent in zip(self.messages, request_messages)
+            if original.get("content") != sent.get("content"))
+        stats.update({
+            "estimated_before": int(before),
+            "estimated_after": int(after),
+            "saved_tokens": max(0, int(before) - int(after)),
+            "clipped_messages": clipped,
+        })
+        return stats
+
+    def prompt_cut_snapshot(self):
+        """Last request's prompt-cut stats, or ``None`` when cutting is off.
+
+        Protocol clients use this so the context they report (and the bar the
+        user sees) describes the request actually sent rather than the uncut
+        transcript estimate.
+        """
+        stats = getattr(self, "_last_prompt_cut", None)
+        return dict(stats) if stats else None
+
+    def _run_evidence_command(self, command, cwd, timeout, shell=False):
+        """Run one evidence command in its own process group, cancellably.
+
+        ``--verify-command`` runs arbitrary user-supplied shell commands, so a
+        timeout or protocol cancel must kill the whole shell pipeline rather
+        than leaking children.  Polling ``console.is_cancelled`` also makes
+        cancellation immediate instead of waiting for the protocol's SIGINT
+        fallback.
+        """
+        process = subprocess.Popen(
+            command, shell=shell, cwd=cwd,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, start_new_session=True)
+        cancel_check = getattr(self.console, "is_cancelled", None)
+        deadline = time.monotonic() + max(float(timeout), 0.1)
+        try:
+            while True:
+                if callable(cancel_check) and cancel_check():
+                    raise utils.LLMCancelled()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                try:
+                    stdout, stderr = process.communicate(
+                        timeout=min(0.1, remaining))
+                    return process.returncode, stdout or "", stderr or ""
+                except subprocess.TimeoutExpired:
+                    continue
+        except BaseException:
+            tools._terminate_process_tree(process)
+            try:
+                process.communicate(timeout=1)
+            except Exception:
+                pass
+            raise
+
+    def _verification_evidence(self):
+        """Collect tool-grounded evidence for the completion verifier.
+
+        The verifier used to see only the assistant's own narrative.  This
+        adds the most recent tool outputs, a read-only git snapshot (when
+        available) and the exit/output of any explicit --verify-command.
+        Returns ``(evidence_text, failed_commands)``.
+
+        Note: this evidence is included in verifier prompts, which are logged
+        to the session event log like every other model request.  The event
+        log applies best-effort redaction (active API key, secret-looking env
+        values, bearer tokens, URL credentials) but arbitrary command output
+        can still contain sensitive data; avoid printing secrets from
+        ``--verify-command`` if session logs may be exported or shared.
+        """
+        commands = getattr(self.args, "verify_command", None) or []
+        if isinstance(commands, str):
+            commands = [commands] if commands.strip() else []
+        grounded = bool(getattr(self.args, "grounded_verify", False)) or bool(commands)
+        if not grounded:
+            return "", []
+        parts = []
+        tool_messages = [
+            message for message in self.messages
+            if isinstance(message, dict) and message.get("role") == "tool"]
+        for message in tool_messages[-6:]:
+            content = media.content_text(message.get("content"))
+            if content.strip():
+                parts.append("recent tool output:\n"
+                             + prompt_cut.clip_text(content, 1500))
+        allowed = getattr(self, "allowed_dir", None)
+        if allowed and os.path.isdir(allowed):
+            for label, argv in (
+                    ("git status --short", ["git", "status", "--short"]),
+                    ("git diff --stat", ["git", "diff", "--stat"])):
+                try:
+                    returncode, stdout, _stderr = self._run_evidence_command(
+                        argv, cwd=allowed, timeout=10)
+                except Exception:
+                    continue
+                output = (stdout or "").strip()
+                if returncode == 0 and output:
+                    parts.append(label + ":\n"
+                                 + prompt_cut.clip_text(output, 2000))
+        failed = []
+        for command in commands:
+            timeout = min(int(getattr(self.args, "tool_timeout", 120) or 120),
+                          300)
+            try:
+                returncode, stdout, stderr = self._run_evidence_command(
+                    command, cwd=allowed or ".", timeout=timeout, shell=True)
+                output = "\n".join(
+                    piece for piece in (stdout or "", stderr or "")
+                    if piece.strip()).strip()
+                parts.append(
+                    "verification command: %s\nexit code: %d\n%s"
+                    % (command, returncode,
+                       prompt_cut.clip_text(output, 4000)))
+                if returncode != 0:
+                    failed.append(command)
+            except utils.LLMCancelled:
+                raise
+            except subprocess.TimeoutExpired:
+                parts.append("verification command: %s\nTIMED OUT after %ss"
+                             % (command, timeout))
+                failed.append(command)
+            except Exception as exc:  # noqa: BLE001 - evidence is best effort
+                parts.append("verification command: %s\nfailed to run: %s"
+                             % (command, exc))
+                failed.append(command)
+        return ("\n\n".join(parts) or "(no tool evidence collected)", failed)
+
     def _generate_plan_and_inject(self, current_instruction, recovery=False):
         """Ask the model to author a plan for the current instruction.
 
@@ -2269,7 +3040,10 @@ class AgentSession:
         label and, in ``open-plan`` mode, is not written into
         ``CURRENT_PLAN.md`` because that document belongs to the agent.
         """
-        plan_prompt_text = prompts.plan_prompt(self.messages, current_instruction)
+        self.console.pause_point()
+        plan_prompt_text = prompts.plan_prompt(
+            self.messages, current_instruction,
+            max_tokens=self._verify_context_tokens())
         plan_text = ""
         self._begin_activity("generating plan")
         try:
@@ -2283,7 +3057,8 @@ class AgentSession:
             # server's thinking-mode rule does not require any assistant
             # reasoning text here; the field is simply not forwarded.
             response, _, usage, _ = utils.unpack_llm_result(
-                utils.call_openai_server(
+                self._call_llm(
+                    "recovery_plan" if recovery else "plan_author",
                     [{"role": "user", "content": plan_prompt_text}],
                     # The generated plan can be long: leave it unlimited (the
                     # server decides the cap) rather than capping the
@@ -2329,10 +3104,10 @@ class AgentSession:
             # it when looking for the turn being answered.
             label = ("Recovery plan for the goal:\n" if recovery
                      else "Current plan for the goal (from CURRENT_PLAN.md):\n")
-            self.messages.append({
+            self._append_message({
                 "role": "user",
                 "content": label + plan_text.strip(),
-            })
+            }, "plan", kind=("recovery" if recovery else "author"))
 
     def _open_plan_document(self):
         """The agent-authored plan document, for strict open-plan verification."""
@@ -2345,16 +3120,32 @@ class AgentSession:
     def _review_plan_completion(self):
         """Once the work looks done, review the plan's completion.
         """
+        self.console.pause_point()
+        evidence, failed_commands = self._verification_evidence()
+        if failed_commands:
+            summary = ("Verification command failed: "
+                       + ", ".join(failed_commands) + "\n\n" + evidence)
+            self.plan_manager.write_plan_summary(summary)
+            self.console.note(
+                "Verification command failed; plan marked unfinished.", "warn")
+            self._append_message({
+                "role": "user",
+                "content": "Plan completion summary (from CURRENT_PLAN.md):\n%s"
+                % summary.strip(),
+            }, "plan_review")
+            return True
         plan_prompt_text = prompts.plan_review_prompt(
             self.messages, self.plan_manager.goal or "",
-            strict=self.strict_verify)
+            strict=self.strict_verify, evidence=evidence,
+            max_tokens=self._verify_context_tokens())
         summary = ""
         self._begin_activity("reviewing plan")
         try:
             self.console.note("Reviewing the current plan...", "info")
             self.console.start_thinking("reviewing plan")
             response, _, usage, _ = utils.unpack_llm_result(
-                utils.call_openai_server(
+                self._call_llm(
+                    "plan_review",
                     [{"role": "user", "content": plan_prompt_text}],
                     max_tokens=1024,
                     temperature=0.0,
@@ -2378,11 +3169,11 @@ class AgentSession:
         self.plan_manager.write_plan_summary(summary)
         if summary and summary.strip():
             # Another loop-injected user turn (see _LOOP_INJECTED_USER_PREFIXES).
-            self.messages.append({
+            self._append_message({
                 "role": "user",
                 "content": "Plan completion summary (from CURRENT_PLAN.md):\n%s"
                 % summary.strip(),
-            })
+            }, "plan_review")
 
         return True
 
@@ -2398,17 +3189,29 @@ class AgentSession:
         only re-queues the outstanding work when the verdict says it is not
         done, so a DONE turn ends without leaving an orphan user message.
         """
+        self.console.pause_point()
+        evidence, failed_commands = self._verification_evidence()
+        if failed_commands:
+            summary = ("Verification command failed: "
+                       + ", ".join(failed_commands) + "\n\n" + evidence)
+            self.plan_manager.write_plan_summary(summary)
+            self.console.note(
+                "Verification command failed; marking unfinished.", "warn")
+            return planning.VERIFY_INCOMPLETE, summary
         prompt_text = prompts.plan_verify_prompt(
             self.messages, self.plan_manager.goal or "",
             strict=self.strict_verify,
             plan_document=self._open_plan_document()
-            if self.plan_strategy == planning.OPEN_PLAN else "")
+            if self.plan_strategy == planning.OPEN_PLAN else "",
+            evidence=evidence,
+            max_tokens=self._verify_context_tokens())
         summary = ""
         self._begin_activity("verifying plan")
         try:
             self.console.start_thinking("verifying plan")
             response, _, usage, _ = utils.unpack_llm_result(
-                utils.call_openai_server(
+                self._call_llm(
+                    "plan_verify",
                     [{"role": "user", "content": prompt_text}],
                     max_tokens=2048 if self.strict_verify else 1024,
                     temperature=0.0,
@@ -2507,11 +3310,80 @@ class AgentSession:
 
     def _compaction_prediction_hook(self, strategy, context):
         """Session callback used by ``maybe_compact`` for a strategy's extras."""
+        if strategy == compaction_mod.CONTINUOUS_MEMORY:
+            return self._memory_rollover(context)
         if strategy == compaction_mod.PREDICT_FILES:
             return self._predict_compaction_files(context)
         if strategy == compaction_mod.PREDICT_MESSAGES:
             return self._predict_compaction_messages(context)
         return []
+
+    # -- continuous memory ------------------------------------------------
+
+    def _memory_active(self):
+        return (getattr(self, "compaction_strategy",
+                        compaction_mod.DEFAULT_COMPACTION_STRATEGY)
+                == compaction_mod.CONTINUOUS_MEMORY)
+
+    def _memory_ensure(self):
+        """Return the session's append-only MemoryLog (creating it lazily)."""
+        if not self._memory_active():
+            return None
+        session_dir = getattr(self, "session_dir", None)
+        if not session_dir:
+            return None
+        path = os.path.join(session_dir, continuous_memory_mod.LOG_FILENAME)
+        if self._memory_log is None or self._memory_log.path != path:
+            log = continuous_memory_mod.MemoryLog(path)
+            self._memory_log = log
+            if log.count():
+                # A loaded log already contains the restored active segment;
+                # baseline the cursor so old messages are not logged twice.
+                self._memory_cursor = len(getattr(self, "messages", []) or [])
+            else:
+                self._memory_cursor = 0
+        return self._memory_log
+
+    def _memory_tool_store(self):
+        """Resolver passed to the memory tools (always targets this session)."""
+        if not self._memory_active():
+            return None
+        return self._memory_ensure()
+
+    def _memory_sync(self, messages=None):
+        """Append not-yet-logged messages from the active transcript."""
+        if not self._memory_active():
+            return
+        log = self._memory_ensure()
+        if log is None:
+            return
+        source = self.messages if messages is None else messages
+        if not isinstance(source, list):
+            return
+        if self._memory_cursor > len(source):
+            self._memory_cursor = len(source)
+        index = self._memory_cursor
+        while index < len(source):
+            message = source[index]
+            if isinstance(message, dict):
+                try:
+                    log.append(message, segment=self.history_index,
+                               message_index=index)
+                except Exception as exc:  # noqa: BLE001 - never break the loop
+                    self.console.note(
+                        f"Could not append to continuous memory: {exc}", "warn")
+                    self._memory_cursor = index
+                    return
+            index += 1
+            self._memory_cursor = index
+
+    def _memory_rollover(self, context):
+        """Flush the old transcript and return the checkpoint message."""
+        log = self._memory_ensure()
+        self._memory_sync(context.messages)
+        count = log.count() if log is not None else 0
+        last_id = log.last_id() if log is not None else 0
+        return [continuous_memory_mod.checkpoint_message(count, last_id)]
 
     def _predict_compaction_files(self, context):
         """Run the ``predict-files`` strategy: summary + predicted reads.
@@ -2537,7 +3409,8 @@ class AgentSession:
         self.console.start_thinking("predicting files")
         try:
             response, tool_calls, usage, _ = utils.unpack_llm_result(
-                utils.call_openai_server(
+                self._call_llm(
+                    "compaction_predict_files",
                     [{"role": "user", "content": prompt}],
                     max_tokens=1024,
                     temperature=0.0,
@@ -2577,8 +3450,10 @@ class AgentSession:
                      "tool_calls": calls}
         predicted = [assistant]
         saved_messages = self.messages
+        saved_suppress = self._suppress_message_events
         try:
             self.messages = predicted
+            self._suppress_message_events = True
             self._run_tool_calls(calls)
         except Exception as exc:  # noqa: BLE001 - fall back to the summary
             self.console.note(
@@ -2586,6 +3461,7 @@ class AgentSession:
             return []
         finally:
             self.messages = saved_messages
+            self._suppress_message_events = saved_suppress
         self.console.note(
             f"Compaction: re-read {len(calls)} predicted file call(s).", "info")
         return compaction_mod.cap_messages(predicted)
@@ -2597,7 +3473,8 @@ class AgentSession:
         self.console.start_thinking("predicting messages")
         try:
             response, _, usage, _ = utils.unpack_llm_result(
-                utils.call_openai_server(
+                self._call_llm(
+                    "compaction_predict_messages",
                     [{"role": "user", "content": prompt}],
                     max_tokens=256,
                     temperature=0.0,
@@ -2744,6 +3621,9 @@ class AgentSession:
         if cmd == "context":
             self._show_context()
             return True
+        if cmd == "skills":
+            self._show_skills()
+            return True
         if cmd in ("background", "bg", "tasks"):
             self._show_background(arg)
             return True
@@ -2764,6 +3644,35 @@ class AgentSession:
             return True
         self.console.note(f"Unknown command {stripped!r}. Try /help.", "warn")
         return True
+
+    def _skills_snapshot(self):
+        """Return metadata for the skills available to this session."""
+        if not getattr(self, "enable_skills", False):
+            return []
+        try:
+            return skills.available_skills(self.allowed_dir)
+        except Exception:
+            return []
+
+    def _show_skills(self):
+        """Show the .mini skills available to this session."""
+        if not getattr(self, "enable_skills", False):
+            self.console.emit(self.console.style(
+                "Skills are disabled for this session (enable --skills / "
+                "the enable-skills setting).", dim=True, fg="cyan"))
+            return
+        available = self._skills_snapshot()
+        self.console.rule("skills", fg="cyan")
+        if not available:
+            self.console.emit("No skills yet. Use create_skill to add one.")
+        else:
+            for item in available:
+                scripts = item.get("scripts") or []
+                suffix = f" [scripts: {', '.join(scripts)}]" if scripts else ""
+                description = item.get("description") or "(no description)"
+                self.console.emit(
+                    f"- {item.get('name')}: {description}{suffix}")
+        self.console.rule(char="═", fg="cyan")
 
     def _show_todos(self, arg):
         """Show or clear the dynamic todo list."""
@@ -3032,6 +3941,10 @@ class AgentSession:
         cache_effects = {spec.cache for spec, _ in parsed
                          if spec.cache != "none"}
         old_model = self.model
+        old_server_url = self.server_url
+        old_api_key_present = bool(self.api_key)
+        old_snapshot = (self._event_settings_snapshot()
+                        if self.event_log is not None else None)
         for spec, value in parsed:
             if spec.attr == "api_key":
                 self.settings.api_key = value
@@ -3051,7 +3964,13 @@ class AgentSession:
                 self.settings.api_key_env = ""
                 self.settings.persist_api_key = False
         self.settings.apply_to_args(self.args)
-        self.console.verbose = bool(getattr(self.args, "verbose", False))
+        self.display_mode = getattr(self.args, "display_mode", "normal")
+        if self.display_mode not in ("normal", "verbose", "collapsed"):
+            self.display_mode = "normal"
+        self.args.display_mode = self.display_mode
+        self.args.verbose = self.display_mode == "verbose"
+        self.console.display_mode = self.display_mode
+        self.console.verbose = self.args.verbose
         self.server_url = str(self.args.url).rstrip("/")
         self.api_key = self.args.api_key or ""
         if self.args.model:
@@ -3081,6 +4000,8 @@ class AgentSession:
         if not compaction_mod.is_strategy(self.compaction_strategy):
             self.compaction_strategy = compaction_mod.DEFAULT_COMPACTION_STRATEGY
         self.scratchpad = bool(self.args.scratchpad)
+        self.full_file_access = bool(
+            getattr(self.args, "full_file_access", False))
         self.dynamic_todo_tracking = bool(
             getattr(self.args, "dynamic_todo_tracking", False))
 
@@ -3099,6 +4020,11 @@ class AgentSession:
             max_output_tokens=getattr(self.args, "max_tokens", None),
         )
         if getattr(self, "messages", None) and not self.args.system_prompt:
+            # The system prompt is replaced *in place*, so a frozen prompt-cut
+            # copy of the old text (keyed by id(message)) would otherwise be
+            # sent verbatim to the model for the rest of the session.
+            self._prompt_cut_state = {}
+            self._last_prompt_cut = None
             self.messages[0]["content"] = self._render_system_prompt()
         elif (announce and cache_effects & {"tools", "prompt"}
               and self.args.system_prompt):
@@ -3111,6 +4037,9 @@ class AgentSession:
             # Permission/shell/planning/model lines live in the static header
             # summary; refresh them after any applied settings change.
             self.console.set_summary(self._tui_header_lines())
+        if old_snapshot is not None:
+            self._log_settings_change(old_snapshot, old_model, old_server_url,
+                                      old_api_key_present)
         if announce:
             self.console.note("Settings updated.", "ok")
         return True
@@ -3450,15 +4379,12 @@ class AgentSession:
         context bar uses; any extra the server-side request adds (tool schemas)
         lands in the overhead row.
         """
-        breakdown = tokens_mod.context_breakdown(self.messages)
-        estimated = sum(breakdown.values())
         try:
             projected = self._projected_input_tokens()
         except Exception:
-            projected = estimated
-        total = max(estimated, projected, 0)
-        if total > estimated:
-            breakdown["request overhead"] += total - estimated
+            projected = None
+        breakdown, total = tokens_mod.reconciled_context_breakdown(
+            self.messages, projected or 0)
 
         window = self.compaction_budget.context_window
         limit = self.compaction_budget.token_limit
@@ -3474,6 +4400,19 @@ class AgentSession:
             f"Compaction at  : {limit:>12,} tokens  ({limit_pct:>5.1f}% of window)",
             "",
         ]
+        cut = self.prompt_cut_snapshot()
+        if cut:
+            if "estimated_after" in cut:
+                lines.insert(3, (
+                    f"Prompt cut     : {cut['budget']:>12,} tokens  "
+                    f"({cut['mode']}; last request "
+                    f"{cut['estimated_before']:,} -> {cut['estimated_after']:,}, "
+                    f"saved {cut['saved_tokens']:,}; "
+                    f"{cut['clipped_messages']} clipped message(s))"))
+            else:
+                lines.insert(3, (
+                    f"Prompt cut     : {cut['budget']:>12,} tokens  "
+                    f"({cut['mode']})"))
         rows = [(label, value) for label, value in breakdown.items() if value > 0]
         if rows:
             lines.append(f"{'category':<22} {'tokens':>10}  {'% window':>8}  {'% used':>8}")
@@ -3655,7 +4594,7 @@ class AgentSession:
         self._runtime_pending_prompt = None
         self.console.note(
             "Repeated failed tool use; prompting a change of approach.", "warn")
-        self.messages.append({"role": "user", "content": prompt})
+        self._append_message({"role": "user", "content": prompt}, "recovery")
         if self._runtime_pending_replan:
             self._runtime_pending_replan = False
             self._generate_recovery_plan()
@@ -3673,6 +4612,126 @@ class AgentSession:
             "Starting a fresh plan after repeated failed attempts.", "info")
         self._generate_plan_and_inject(goal, recovery=True)
 
+    def _repair_dangling_tool_calls(self, messages=None):
+        """Make every assistant tool_calls batch followed by its tool results.
+
+        Interrupted turns (cancel, protocol disconnect, unexpected exception) can
+        leave an assistant ``tool_calls`` message without one or more matching
+        tool messages. OpenAI-compatible servers reject such a transcript on the
+        next request, so missing results get deterministic synthetic tool
+        messages and orphan/duplicate tool messages are dropped. Returns True
+        when *messages* was modified.
+        """
+        target = self.messages if messages is None else messages
+        if not isinstance(target, list) or not target:
+            return False
+        repaired = []
+        changed = False
+        index = 0
+        while index < len(target):
+            message = target[index]
+            if not isinstance(message, dict):
+                repaired.append(message)
+                index += 1
+                continue
+            role = message.get("role")
+            if role == "tool":
+                # Orphan tool message: its assistant tool_calls batch is gone.
+                changed = True
+                index += 1
+                continue
+            if not (role == "assistant" and message.get("tool_calls")):
+                repaired.append(message)
+                index += 1
+                continue
+            calls = message.get("tool_calls") or []
+            call_ids = []
+            normalized_calls = []
+            assistant_changed = False
+            for position, call in enumerate(calls):
+                if not isinstance(call, dict):
+                    assistant_changed = True
+                    continue
+                item = dict(call)
+                call_id = str(item.get("id") or "").strip()
+                if not call_id:
+                    call_id = f"call_repaired_{index}_{position}"
+                    item["id"] = call_id
+                    assistant_changed = True
+                call_ids.append(call_id)
+                normalized_calls.append(item)
+            assistant_message = message
+            if assistant_changed:
+                assistant_message = dict(message)
+                assistant_message["tool_calls"] = normalized_calls
+                changed = True
+            cursor = index + 1
+            existing = {}
+            while (cursor < len(target) and isinstance(target[cursor], dict)
+                   and target[cursor].get("role") == "tool"):
+                tool_message = target[cursor]
+                tool_id = str(tool_message.get("tool_call_id") or "").strip()
+                if tool_id in call_ids and tool_id not in existing:
+                    existing[tool_id] = tool_message
+                else:
+                    changed = True
+                cursor += 1
+            repaired.append(assistant_message)
+            for call_id in call_ids:
+                if call_id in existing:
+                    repaired.append(existing[call_id])
+                else:
+                    repaired.append({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": ("Error: previous tool call was interrupted "
+                                    "before a result was recorded."),
+                    })
+                    changed = True
+            index = cursor
+        if changed:
+            previous = target[:]
+            target[:] = repaired
+            if target is getattr(self, "messages", None):
+                # The transcript was rebuilt in place. Frozen prompt-cut copies
+                # (keyed by id(message)) no longer describe these objects, and
+                # the index-based continuous-memory cursor points at the wrong
+                # messages. Drop the cut state and re-align the journal.
+                self._prompt_cut_state = {}
+                self._last_prompt_cut = None
+                self._realign_memory_journal(previous, target)
+        return changed
+
+    def _realign_memory_journal(self, previous, target):
+        """Append only the messages a transcript repair actually introduced.
+
+        The repair keeps surviving message objects but drops orphan tool
+        results, normalises assistant ``tool_calls`` and inserts synthetic tool
+        messages, so indices shift.  Re-walking from the continuous-memory
+        cursor would append already-logged messages a second time; instead
+        append only the messages that were not in the journal before the
+        rebuild, then baseline the cursor at the rebuilt transcript.
+        """
+        cursor = max(int(getattr(self, "_memory_cursor", 0) or 0), 0)
+        logged_before = {id(message) for message in previous[:cursor]}
+        self._memory_cursor = len(target)
+        if self._memory_active():
+            log = self._memory_ensure()
+            if log is not None:
+                for index, message in enumerate(target):
+                    if (not isinstance(message, dict)
+                            or id(message) in logged_before):
+                        continue
+                    try:
+                        log.append(message, segment=self.history_index,
+                                   message_index=index)
+                    except Exception as exc:  # noqa: BLE001 - never break loop
+                        self.console.note(
+                            f"Could not append to continuous memory: {exc}",
+                            "warn")
+                        self._memory_cursor = index
+                        return
+
     def _run_tool_calls(self, tool_calls):
         self.console.note(f"LLM is trying to call {len(tool_calls)} tool(s).", "info")
         # Show a "… calling tool" spinner (in-place, non-scrolling) while the
@@ -3680,7 +4739,7 @@ class AgentSession:
         # call. Always stopped (finally) so it can never leak into the next turn.
 
         try:
-            for call in tool_calls:
+            for index, call in enumerate(tool_calls):
                 function = (call or {}).get("function") or {}
                 name = function.get("name", "?")
                 try:
@@ -3689,14 +4748,34 @@ class AgentSession:
                     params = {}
                 if not isinstance(params, dict):
                     params = {}
+                call_id = (call or {}).get("id") or f"call-{index}"
+                started = time.monotonic()
+                self._log_tool_call(call_id, name, params)
+                hook = getattr(self.console, "tool_call_started", None)
+                if hook is not None:
+                    hook(call_id, name, params)
                 self._begin_activity(f"running tool {name}")
                 self._last_tool_result_text = ""
+                completed = False
                 try:
                     self._run_one_tool_call(call)
+                    completed = True
                 finally:
                     self._end_activity()
-                self._note_tool_outcome(name, params,
-                                        self._last_tool_result_text)
+                    finished = getattr(self.console, "tool_call_finished", None)
+                    result = self._last_tool_result_text
+                    if not completed:
+                        result = "Error: cancelled by user."
+                    if finished is not None:
+                        finished(call_id, name, params, result,
+                                 completed=completed,
+                                 duration=time.monotonic() - started)
+                    self._log_tool_result(
+                        call_id, name, params, result,
+                        (time.monotonic() - started) * 1000.0)
+                if completed:
+                    self._note_tool_outcome(name, params,
+                                            self._last_tool_result_text)
         finally:
             self.console.stop_tool_call()
         self._inject_runtime_recovery()
@@ -3749,7 +4828,8 @@ class AgentSession:
         # 1) Sandbox: keep every filesystem tool inside --allowed-dir. (In plan
         #    mode the tracking files are maintained by the loop directly -- not
         #    through agent tools -- so nothing here needs an exemption.)
-        if (not tool_paths_are_allowed(name, tool_params, self.allowed_dir)
+        if (not getattr(self, "full_file_access", False)
+                and not tool_paths_are_allowed(name, tool_params, self.allowed_dir)
                 and not self._is_report_file(name, tool_params)):
             # The one exemption is a sub-agent's own report.md, which lives under
             # the cache dir (outside --allowed-dir) so the parent can read it.
@@ -3771,11 +4851,11 @@ class AgentSession:
                         call_id, f"Error: could not read image {image_path}: {exc}")
                     return
                 self._append_tool_result(call_id, text)
-                self.messages.append({
+                self._append_message({
                     "role": "user",
                     "content": media.user_content(
                         f"Image read from the task: {image_path}", [ref]),
-                })
+                }, "image_note")
                 return
 
         # 2) Shell-safety classifier (DENY / ASK / ALLOW), always enforced.
@@ -3821,8 +4901,13 @@ class AgentSession:
             tier = reason = None
 
         # 3) Permission prompt. Either the user asked for prompts on every call,
-        #    or the shell-safety classifier flagged this command as risky (ASK).
-        if needs_permission(self.args, shell_cmd, tier):
+        #    the shell-safety classifier flagged this command as risky (ASK), or
+        #    an external tool provider declared that it requires approval.
+        entry = self.tools_dict.get(name) or {}
+        needs_approval = bool(entry.get("requires_permission")) and not sudo_disables_prompts(self.args)
+        always_allowed = name in getattr(self, "session_allowed_tools", set())
+        if (not always_allowed
+                and (needs_permission(self.args, shell_cmd, tier) or needs_approval)):
             if self.background_mode:
                 # A sub-agent has no human to ask (and forwarding the prompt to
                 # the parent would hang an unattended parent). Refuse instead of
@@ -3846,9 +4931,18 @@ class AgentSession:
         #    just the turns. In verbose mode everything is printed permanently.
         transient = not self.console.verbose
         func = self.tools_dict[name]["function"]
-        result = call_function_with_timeout(func, tool_params, name,
-                                            timeout_seconds=self.args.tool_timeout,
-                                            console=self.console)
+        call_params = dict(tool_params)
+        if name == "run_shell_command" and "timeout" not in call_params:
+            call_params["timeout"] = self.args.tool_timeout
+        while True:
+            result = call_function_with_timeout(
+                func, call_params, name,
+                timeout_seconds=self.args.tool_timeout,
+                console=self.console)
+            if not self._offer_timeout_increase(name, result):
+                break
+            call_params = dict(call_params)
+            call_params["timeout"] = self.args.tool_timeout
 
         self.console.tool_call_display(name, tool_params, result, transient=transient)
         self._append_tool_result(call_id, str(result))
@@ -3886,6 +4980,37 @@ class AgentSession:
             self.console.note(f"Sub-agent '{name}' failed: {e}", "error")
             return f"Error: sub-agent '{name}' failed: {e}"
 
+    def _offer_timeout_increase(self, name, result):
+        """Offer a larger shell timeout after a timed-out shell command."""
+        if getattr(self, "background_mode", False):
+            return False
+        if name != "run_shell_command":
+            return False
+        text = str(result or "").strip().lower()
+        if not (text.startswith("error:") and "timed out" in text):
+            return False
+        current = int(getattr(self.args, "tool_timeout",
+                              DEFAULT_TOOL_TIMEOUT) or 0)
+        next_limit = next_tool_timeout(current)
+        if next_limit is None or next_limit > TOOL_TIMEOUT_MAX:
+            return False
+        options = [
+            f"Increase timeout to {next_limit}s and retry",
+            f"Keep the {current}s timeout",
+        ]
+        title = (
+            f"Shell command timed out after {current}s. "
+            f"Increase the shell timeout to {next_limit}s and retry?")
+        choice = self.console.choose(title, options, default=2)
+        if choice != 1:
+            return False
+        self._apply_settings({"tool-timeout": str(next_limit)},
+                             confirm_cache=False, announce=False)
+        self.console.note(
+            f"Shell timeout increased to {next_limit}s; retrying command.",
+            "ok")
+        return True
+
     def _ask_permission(self, name, params_str, shell_cmd, tier, reason):
         """Prompt the user to confirm a tool call (ask-permission mode).
 
@@ -3893,7 +5018,11 @@ class AgentSession:
         to the console so all interactive input lives in one place. Returns True
         to proceed."""
         try:
-            return self.console.ask_permission(name, params_str, shell_cmd, tier, reason)
+            granted = self.console.ask_permission(
+                name, params_str, shell_cmd, tier, reason)
+            self._log_permission(name, params_str, shell_cmd, tier, reason,
+                                 granted)
+            return granted
         except (EOFError, KeyboardInterrupt):
             self.console.note("Thank you. Goodbye! Saving history...", "info")
             self.shutdown()
@@ -3901,9 +5030,11 @@ class AgentSession:
 
     def _append_tool_result(self, call_id, content):
         self._last_tool_result_text = str(content)
-        self.messages.append({"role": "tool", "tool_call_id": call_id, "content": str(content)})
+        self._append_message(
+            {"role": "tool", "tool_call_id": call_id, "content": str(content)},
+            "tool", tool_call_id=call_id)
 
-    def _print_assistant(self, text):
+    def _print_assistant(self, text, reasoning=None):
         # A delimiter line before every agent turn keeps consecutive turns
         # visually separated (the assistant may reply several times in a row
         # in auto-mode, or right after a tool-call summary).
@@ -3913,7 +5044,7 @@ class AgentSession:
         # refreshes every turn because it is recomputed from the projection
         # (which is reset after a compaction, so the bar drops back down there).
         self.console.turn("Assistant", text, accent="green",
-                          badge=self._context_badge())
+                          badge=self._context_badge(), reasoning=reasoning)
 
     def _persist(self):
         """Write the current segment, recorder and usage totals to disk.
@@ -3930,6 +5061,8 @@ class AgentSession:
                 self.console.note(f"Could not save the {label}: {e}", "error")
                 return None
 
+        self._repair_dangling_tool_calls()
+        self._memory_sync()
         attempt("history segment", lambda: save_history(
             self.messages, self.cache_dir, self.unique_id, self.history_index))
         attempt("history recorder", lambda: save_summary(
@@ -3938,6 +5071,7 @@ class AgentSession:
             self.token_stats, self.cache_dir, self.unique_id, self.history_index))
         total_path = attempt("session usage", lambda: save_total_usage(
             self.total_usage, self.cache_dir, self.unique_id))
+        attempt("session metadata", lambda: write_session_info(self))
         if usage_path or total_path:
             self.console.note(
                 f"Saved usage to: {usage_path} (session total: {total_path})", "info")
@@ -3983,6 +5117,14 @@ class AgentSession:
         # The detailed per-field usage block is verbose-only (the console
         # documents it that way); in the quiet default view the good-bye box
         # below carries the same totals, so nothing is lost by leaving it out.
+        if self.event_log is not None and self._event_log_ready:
+            try:
+                self.event_log.emit(
+                    "session_end", history_index=self.history_index,
+                    segment_count=len(segments),
+                    total_usage=dict(self.total_usage))
+            except Exception:
+                pass
         if self.console.verbose:
             self.console.usage_summary(self.total_usage)
         if farewell:
@@ -4059,10 +5201,21 @@ class AgentSession:
         is not appended to the transcript (and not recorded). A step that does
         call tools is kept normally.
         """
+        # Ensure no interrupted tool call can reach the model server.
+        if self._repair_dangling_tool_calls():
+            self.console.note(
+                "Repaired an interrupted tool call in history.", "warn")
+        # Safe boundary: a protocol client may pause the turn here so it can
+        # apply settings changes before the next model call.
+        self.console.pause_point()
         # Keep long sessions within the model's context window. Compaction
         # rolls the session over to a fresh history segment (history_index + 1)
         # and returns that bump so the recorder can stay flat across it.
         segment_before = dict(self.token_stats)
+        # Flush newly appended messages (user input, loop injections, the
+        # in-flight tool exchange) to continuous memory before any rollover
+        # replaces the transcript.
+        self._memory_sync()
         # The segment as it stands *before* compaction: it has to be flushed to
         # disk as it is being closed (see below), because nothing else writes it.
         closing_messages = self.messages
@@ -4078,6 +5231,7 @@ class AgentSession:
             preserve=self._persistent_messages,
             strategy=self.compaction_strategy,
             prediction_hook=self._compaction_prediction_hook,
+            event_log=self.event_log if self._event_log_ready else None,
         )
         # The compaction call itself was billed to the segment that is being
         # closed, so fold its delta into the session total here (the rollover
@@ -4085,6 +5239,14 @@ class AgentSession:
         self._bill_compaction(segment_before)
 
         if did_compact:
+            # The transcript was replaced; cached clipping decisions no longer
+            # describe these message objects.
+            self._prompt_cut_state = {}
+            self._last_prompt_cut = None
+            # The paged rollover reuses system/preamble/tail messages that are
+            # already logged and adds a synthetic checkpoint; baseline the
+            # cursor at the rebuilt transcript so only future appends are logged.
+            self._memory_cursor = len(self.messages)
             # The transcript was replaced, so the last prompt-size report now
             # describes a conversation that no longer exists. Dropping it makes
             # the next projection a plain estimate of the (much shorter)
@@ -4115,25 +5277,58 @@ class AgentSession:
             # Snapshot the compacted messages into the new segment so its turns
             # are preserved, and record the summary as the first turn of it.
             save_history(self.messages, self.cache_dir, self.unique_id, self.history_index)
-            self._record_turn(
-                f"summary: history_{new_index - 1}.json "
-                f"({plural(len(closing_messages), 'message')}) compacted into a "
-                f"summary; history_{self.history_index}.json started",
-                self.messages)
+            if self.compaction_strategy == compaction_mod.CONTINUOUS_MEMORY:
+                self._record_turn(
+                    f"checkpoint: history_{new_index - 1}.json "
+                    f"({plural(len(closing_messages), 'message')}) paged to "
+                    f"continuous memory; history_{self.history_index}.json "
+                    f"started",
+                    self.messages)
+            else:
+                self._record_turn(
+                    f"summary: history_{new_index - 1}.json "
+                    f"({plural(len(closing_messages), 'message')}) compacted into a "
+                    f"summary; history_{self.history_index}.json started",
+                    self.messages)
 
         # Show a "… thinking" spinner while the LLM works (in-place, non-scrolling;
         # a no-op on non-TTY / ASCII output). Stopped right after the call returns.
         # Capture the transcript length *before* the call: this is exactly how
-        # many messages the reported prompt_tokens describe.
+        # many messages the reported prompt_tokens describe. The request copy
+        # may have old tool outputs clipped (self.messages is never mutated).
         sent_message_count = len(self.messages)
+        request_messages = self.messages
+        cut_budget = self._prompt_cut_budget()
+        cut_stats = None
+        if cut_budget > 0:
+            cut_mode = getattr(self.args, "prompt_cut_mode",
+                               prompt_cut.DEFAULT_CUT_MODE)
+            stable = cut_mode != "sliding"
+            request_messages = prompt_cut.cut_messages_for_request(
+                self.messages, max_tokens=cut_budget,
+                keep_recent_tool_messages=getattr(
+                    self.args, "prompt_cut_keep_tool_messages",
+                    prompt_cut.DEFAULT_KEEP_TOOL_MESSAGES),
+                old_tool_chars=getattr(
+                    self.args, "prompt_cut_old_tool_chars",
+                    prompt_cut.DEFAULT_OLD_TOOL_CHARS),
+                recent_tool_chars=getattr(
+                    self.args, "prompt_cut_recent_tool_chars",
+                    prompt_cut.DEFAULT_RECENT_TOOL_CHARS),
+                stable=stable,
+                state=self._prompt_cut_state if stable else None)
+            cut_stats = self._prompt_cut_stats(
+                cut_budget, cut_mode, request_messages)
+        self._last_prompt_cut = cut_stats
         self.console.start_thinking()
         self._begin_activity(
             f"waiting for LLM response ({self.model or 'model'})")
         try:
             response_text, tool_calls, usage, reasoning_content = \
                 utils.unpack_llm_result(
-                    utils.call_openai_server(
-                        self.messages,
+                    self._call_llm(
+                        "main",
+                        request_messages,
                         max_tokens=self.args.max_tokens,
                         temperature=self.args.temperature,
                         model=self.model,
@@ -4142,6 +5337,12 @@ class AgentSession:
                         api_key=self.api_key,
                         timeout=self.args.llm_timeout,
                         console=self.console,
+                        stream_callback=getattr(
+                            self.console, "stream_delta", None),
+                        cancel_check=getattr(
+                            self.console, "is_cancelled", None),
+                        event_extra=({"prompt_cut": cut_stats}
+                                     if cut_stats else None),
                     ))
         finally:
             self.console.stop_thinking()
@@ -4160,7 +5361,15 @@ class AgentSession:
             }
 
         self._record_usage(usage)
-        self._note_prompt_size(usage, sent_message_count)
+        if cut_budget > 0:
+            # The server reported the token count of the *clipped* request;
+            # using it for the persisted transcript would make compaction and
+            # the context bar undercount the full history. Keep the projection
+            # on the full-transcript heuristic while prompt cutting is active.
+            self.last_prompt_tokens = 0
+            self.last_prompt_message_count = 0
+        else:
+            self._note_prompt_size(usage, sent_message_count)
         made_tool_calls = bool(tool_calls)
         if made_tool_calls:
             self.token_stats["tool_calls"] += len(tool_calls)
@@ -4169,7 +5378,9 @@ class AgentSession:
             # completion review is due again.
 
         if response_text:
-            self._print_assistant(response_text)
+            self._print_assistant(response_text, reasoning_content)
+        elif reasoning_content:
+            self.console.assistant_reasoning(reasoning_content)
 
         # Append the assistant turn exactly as the server returned it. The
         # thinking-mode ``reasoning_content`` belongs on this message and must
@@ -4189,7 +5400,11 @@ class AgentSession:
         if reasoning_content is not None:
             assistant_message["reasoning_content"] = reasoning_content
         dropped_final = not keep_final_response and not tool_calls
-        self.messages.append(assistant_message)
+        self.messages.append(_stamp_message(assistant_message))
+        if not dropped_final:
+            self._log_message_at(
+                len(self.messages) - 1, assistant_message, "assistant",
+                request_id=getattr(self, "_last_llm_request_id", None))
 
         if tool_calls:
             self._run_tool_calls(tool_calls)
@@ -4221,10 +5436,15 @@ class AgentSession:
                 nudge = TRUNCATED_RETRY_NUDGES[
                     min(self._truncated_retries - 1,
                         len(TRUNCATED_RETRY_NUDGES) - 1)]
-                self.messages.append({"role": "user", "content": nudge})
+                self._append_message(
+                    {"role": "user", "content": nudge}, "nudge")
+                self._memory_sync()
                 return True
             self.console.note("Warning: no response was given by the LLM.", "error")
 
+        # Record the assistant reply and its tool results/loop injections in
+        # the append-only continuous-memory log.
+        self._memory_sync()
         # Mirror the running tool-call total into this call's usage dict so the
         # per-call usage line reports the actual tool-call count (the server
         # does not, so usage.get("tool_calls") would always be 0 otherwise).
@@ -4273,6 +5493,56 @@ class _Abort(Exception):
 
 def main():
     args = parse_args()
+    if getattr(args, "list_providers", False):
+        from . import providers
+        print(json.dumps(providers.state(args.providers_file), indent=2,
+                         ensure_ascii=False))
+        return 0
+    if getattr(args, "provider", None):
+        from . import providers
+        try:
+            selected = providers.resolve_provider(
+                args.provider, args.providers_file)
+        except providers.ProviderError as exc:
+            sys.stderr.write(f"mini-code: provider error: {exc}\n")
+            return 2
+        if selected.get("base_url") and args.url == DEFAULT_MODEL_URL:
+            args.url = selected["base_url"]
+        if selected.get("model") and not getattr(args, "model", None):
+            args.model = selected["model"]
+        if selected.get("api_key") and not getattr(args, "api_key", None):
+            args.api_key = selected["api_key"]
+    if getattr(args, "export_training", None):
+        if not args.export_out:
+            sys.stderr.write(
+                "mini-code: --export-out PATH is required with "
+                "--export-training (use '-' for stdout)\n")
+            return 2
+        from . import training
+        try:
+            summary = training.export_session(
+                args.export_training, args.export_out,
+                cache_dir=args.cache_dir, mode=args.export_mode,
+                include_aux=args.export_include_aux,
+                include_failed=args.export_include_failed,
+                exclude_compacted=args.export_exclude_compacted,
+                materialize_images=args.export_materialize_images)
+        except Exception as exc:
+            sys.stderr.write(f"mini-code: export failed: {exc}\n")
+            return 1
+        if args.export_out != "-":
+            print(f"Exported {summary['examples']} {summary['mode']} example(s) "
+                  f"to {summary['output']}")
+        else:
+            sys.stderr.write(
+                f"Exported {summary['examples']} {summary['mode']} example(s)\n")
+        return 0
+    if getattr(args, "list_sessions", False):
+        from . import protocol
+        return protocol.run_list_sessions(args)
+    if getattr(args, "protocol", False):
+        from . import protocol
+        return protocol.run_protocol(args)
     # Startup deliberately does not load previous-session settings: the resume
     # offer comes first, then the chosen session imports its own settings.
     session = AgentSession(args, defer_model=True)

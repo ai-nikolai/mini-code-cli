@@ -24,6 +24,7 @@ from typing import Any
 
 from . import compaction as compaction_mod
 from . import planning
+from . import prompt_cut
 from . import recovery
 from . import ui
 from . import utils
@@ -72,6 +73,9 @@ class SettingSpec:
     choices: tuple[str, ...] = ()
     mutable: bool = True
     cache: str = "none"
+    label: str = ""
+    help: str = ""
+    choice_help: dict[str, str] = field(default_factory=dict)
 
 
 #: Display groups, in table order. Every mutable setting appears exactly once.
@@ -79,15 +83,19 @@ SETTINGS_GROUPS = (
     ("Model & connection", ("model", "url", "api_key")),
     ("Generation", ("temperature", "max_tokens", "max_context_tokens")),
     ("Planning", ("plan", "plan_strategy", "strict_verify", "allow_nudge",
-                  "nudge_limit")),
+                  "nudge_limit", "verify_context_tokens", "grounded_verify")),
     ("Compaction", ("compaction_strategy",)),
+    ("Prompt budget", ("prompt_cut_tokens", "prompt_cut_mode",
+                       "prompt_cut_old_tool_chars",
+                       "prompt_cut_recent_tool_chars",
+                       "prompt_cut_keep_tool_messages")),
     ("Tools & permissions",
-     ("enable_shell", "enable_subagents", "enable_skills", "sudo",
-      "ask_permission", "background")),
+     ("enable_shell", "full_file_access", "enable_subagents", "enable_skills",
+      "sudo", "ask_permission", "background")),
     ("Runtime limits", ("tool_timeout", "llm_timeout")),
-    ("Display", ("verbose",)),
     ("Agent behaviour", ("runtime_strategy", "dynamic_todo_tracking",
                          "auto_mode", "scratchpad")),
+    ("Display", ("display_mode",)),
 )
 
 GROUP_BY_ATTR = {
@@ -97,60 +105,239 @@ GROUP_BY_ATTR = {
 
 def _specs():
     # The order follows SETTINGS_GROUPS; /settings numbers are 1-based in this
-    # order.
+    # order. Labels/help/choice_help are the single source of truth shared by
+    # the CLI, protocol clients and docs/SETTINGS.md.
     return (
-        SettingSpec("model", "model", "str", None, cache="model"),
-        SettingSpec("url", "url", "str", DEFAULT_MODEL_URL, cache="model"),
-        SettingSpec("api-key", "api_key", "str", "", mutable=True,
-                    cache="model"),
-        SettingSpec("temperature", "temperature", "float",
-                    DEFAULT_TEMPERATURE),
-        SettingSpec("max-tokens", "max_tokens", "int", None),
-        SettingSpec("max-context-tokens", "max_context_tokens", "int", None),
-        SettingSpec("plan", "plan", "bool", False, cache="prompt"),
-        SettingSpec("plan-strategy", "plan_strategy", "choice",
-                    planning.DEFAULT_PLAN_STRATEGY,
-                    choices=planning.PLAN_STRATEGIES, cache="prompt"),
-        SettingSpec("strict-verify", "strict_verify", "bool", False),
-        SettingSpec("allow-nudge", "allow_nudge", "bool", False),
-        SettingSpec("nudge-limit", "nudge_limit", "int", 1),
-        SettingSpec("compaction-strategy", "compaction_strategy", "choice",
-                    compaction_mod.DEFAULT_COMPACTION_STRATEGY,
-                    choices=compaction_mod.strategy_choices()),
-        SettingSpec("enable-shell", "enable_shell", "bool", False,
-                    cache="tools"),
-        SettingSpec("enable-subagents", "enable_subagents", "bool", False,
-                    cache="tools"),
-        SettingSpec("enable-skills", "enable_skills", "bool", False,
-                    cache="tools"),
-        SettingSpec("sudo", "sudo", "bool", False),
-        SettingSpec("ask-permission", "ask_permission", "bool", False),
-        SettingSpec("background", "background", "bool", False, cache="tools"),
-        SettingSpec("tool-timeout", "tool_timeout", "int",
-                    DEFAULT_TOOL_TIMEOUT),
-        SettingSpec("llm-timeout", "llm_timeout", "int", DEFAULT_HTTP_TIMEOUT),
-        SettingSpec("verbose", "verbose", "bool", False),
-        SettingSpec("runtime-strategy", "runtime_strategy", "choice",
-                    recovery.DEFAULT_RUNTIME_STRATEGY,
-                    choices=recovery.RUNTIME_STRATEGIES),
-        SettingSpec("dynamic-todo-tracking", "dynamic_todo_tracking", "bool",
-                    False, cache="tools"),
-        SettingSpec("auto-mode", "auto_mode", "bool", False),
-        SettingSpec("scratchpad", "scratchpad", "bool", False, cache="prompt"),
+        SettingSpec(
+            "model", "model", "str", None, cache="model",
+            label="Model",
+            help="Model id served by the endpoint. Leave blank to let mini-code detect one."),
+        SettingSpec(
+            "url", "url", "str", DEFAULT_MODEL_URL, cache="model",
+            label="Server URL",
+            help="OpenAI-compatible chat-completions endpoint, e.g. http://localhost:30000 or https://api.deepseek.com."),
+        SettingSpec(
+            "api-key", "api_key", "str", "", mutable=True, cache="model",
+            label="API key",
+            help="Stored with this session by mini-code in settings.json (mode 0600). Prefer providers to manage keys."),
+        SettingSpec(
+            "temperature", "temperature", "float", DEFAULT_TEMPERATURE,
+            label="Temperature",
+            help="Sampling temperature for model replies (0 = deterministic)."),
+        SettingSpec(
+            "max-tokens", "max_tokens", "int", None,
+            label="Max reply tokens",
+            help="Maximum output tokens per reply. Blank derives the default from the model."),
+        SettingSpec(
+            "max-context-tokens", "max_context_tokens", "int", None,
+            label="Compaction budget",
+            help="Input-token budget before history is compacted. Blank derives it from the model context window minus reply reserve."),
+        SettingSpec(
+            "plan", "plan", "bool", False, cache="prompt",
+            label="Plan mode",
+            help="Keep CURRENT_GOAL.md and CURRENT_PLAN.md and run planning/verification steps."),
+        SettingSpec(
+            "plan-strategy", "plan_strategy", "choice",
+            planning.DEFAULT_PLAN_STRATEGY,
+            choices=planning.PLAN_STRATEGIES, cache="prompt",
+            label="Plan strategy",
+            help="How plan mode authors, reviews and verifies plans.",
+            choice_help={
+                "plan-verify2": "Author a plan, verify work with a machine-readable DONE/INCOMPLETE verdict, and skip the final step on DONE.",
+                "plan-verify": "Author a plan, review it when work settles, and keep the final step only when it calls a tool.",
+                "plan-verify-step": "Author a plan, review it, and always run one final step.",
+                "open-plan": "The agent maintains its own plan document under the working directory; the loop does not author or review it.",
+            }),
+        SettingSpec(
+            "strict-verify", "strict_verify", "bool", False,
+            label="Strict verification",
+            help="Use evidence-based verification prompts for planning/review stages; unproven requirements count as unfinished."),
+        SettingSpec(
+            "verify-context-tokens", "verify_context_tokens", "int", 0,
+            cache="prompt",
+            label="Verify context budget (tokens)",
+            help="Token budget for the transcript rendered into plan/review/verify prompts. 0 keeps the full transcript."),
+        SettingSpec(
+            "grounded-verify", "grounded_verify", "bool", False,
+            cache="prompt",
+            label="Grounded verification",
+            help="Give the completion verifier recent tool outputs and a read-only git status/diff snapshot as ground-truth evidence."),
+        SettingSpec(
+            "allow-nudge", "allow_nudge", "bool", False,
+            label="Allow continuation nudge",
+            help="In plan mode, ask text-only replies to continue (or answer DONE) before reviewing the plan."),
+        SettingSpec(
+            "nudge-limit", "nudge_limit", "int", 1,
+            label="Nudge limit",
+            help="Maximum continuation nudges per text-only stop."),
+        SettingSpec(
+            "compaction-strategy", "compaction_strategy", "choice",
+            compaction_mod.DEFAULT_COMPACTION_STRATEGY,
+            choices=compaction_mod.strategy_choices(), cache="tools",
+            label="Compaction strategy",
+            help="What survives when history is compacted at the context limit.",
+            choice_help={
+                "summarise": "Summary only (default): replace older turns with an LLM-written summary.",
+                "predict-files": "Summary plus re-reading the files the model predicts it still needs.",
+                "predict-messages": "Summary plus the original messages the model predicts are worth keeping.",
+                "continuous_memory": "No summary: page old turns to an append-only log and retrieve them with memory_search/memory_read/memory_tail.",
+            }),
+        SettingSpec(
+            "prompt-cut-tokens", "prompt_cut_tokens", "int", 0, cache="prompt",
+            label="Prompt cut budget (tokens)",
+            help="Estimated-token budget for each main request; large tool outputs and messages are clipped in the request copy only. 0 disables prompt cutting."),
+        SettingSpec(
+            "prompt-cut-mode", "prompt_cut_mode", "choice",
+            prompt_cut.DEFAULT_CUT_MODE, choices=prompt_cut.CUT_MODES,
+            cache="prompt",
+            label="Prompt cut mode",
+            help="How clipped tool outputs are decided across requests.",
+            choice_help={
+                "stable": "Clip each message once and keep earlier prompts byte-identical so the server prefix cache is reused (default).",
+                "sliding": "Re-clip tool outputs as they age: more recent detail, more cache misses.",
+            }),
+        SettingSpec(
+            "prompt-cut-old-tool-chars", "prompt_cut_old_tool_chars", "int",
+            prompt_cut.DEFAULT_OLD_TOOL_CHARS, cache="prompt",
+            label="Old tool output chars",
+            help="Characters kept from each old tool output in a cut request."),
+        SettingSpec(
+            "prompt-cut-recent-tool-chars", "prompt_cut_recent_tool_chars", "int",
+            prompt_cut.DEFAULT_RECENT_TOOL_CHARS, cache="prompt",
+            label="Recent tool output chars",
+            help="Characters kept from recent tool outputs in a sliding-mode cut request."),
+        SettingSpec(
+            "prompt-cut-keep-tool-messages", "prompt_cut_keep_tool_messages",
+            "int", prompt_cut.DEFAULT_KEEP_TOOL_MESSAGES, cache="prompt",
+            label="Tool outputs kept intact",
+            help="How many of the newest tool outputs are left unclipped."),
+        SettingSpec(
+            "enable-shell", "enable_shell", "bool", False, cache="tools",
+            label="Shell execution",
+            help="Allow run_shell_command. Destructive commands are still refused and risky ones ask for confirmation."),
+        SettingSpec(
+            "full-file-access", "full_file_access", "bool", False, cache="prompt",
+            label="Full File Access Mode",
+            help="Allow file tools and shell working directories to access paths outside --allowed-dir (useful on SSH hosts). Shell safety and permission prompts still apply."),
+        SettingSpec(
+            "enable-subagents", "enable_subagents", "bool", False, cache="tools",
+            label="Sub-agents",
+            help="Expose built-in sub-agent tools that delegate work to nested sessions."),
+        SettingSpec(
+            "enable-skills", "enable_skills", "bool", False, cache="tools",
+            label="Skills",
+            help="Expose .mini skills tools, including run_skill (Python execution in the skill directory)."),
+        SettingSpec(
+            "sudo", "sudo", "bool", False,
+            label="Sudo mode",
+            help="Skip permission prompts for non-destructive tool calls. DENY-tier commands are still blocked."),
+        SettingSpec(
+            "ask-permission", "ask_permission", "bool", False,
+            label="Ask permission",
+            help="Ask for approval before every tool call."),
+        SettingSpec(
+            "background", "background", "bool", False, cache="tools",
+            label="Background tasks",
+            help="Allow long-running shell commands and sub-agents via the background tool."),
+        SettingSpec(
+            "tool-timeout", "tool_timeout", "int", DEFAULT_TOOL_TIMEOUT,
+            label="Tool timeout (seconds)",
+            help="Wall-clock limit for a single tool call. When a shell command times out, mini-code offers to raise this through 300s and 600s (capped at 600s)."),
+        SettingSpec(
+            "llm-timeout", "llm_timeout", "int", DEFAULT_HTTP_TIMEOUT,
+            label="LLM timeout (seconds)",
+            help="HTTP timeout for model server requests (reasoning models can be slow)."),
+        SettingSpec(
+            "runtime-strategy", "runtime_strategy", "choice",
+            recovery.DEFAULT_RUNTIME_STRATEGY,
+            choices=recovery.RUNTIME_STRATEGIES,
+            label="Recovery strategy",
+            help="How the loop reacts when a tool call fails repeatedly.",
+            choice_help={
+                "normal": "No automatic recovery prompts.",
+                "prompt-change": "After 3 consecutive failures, prompt the model to rethink its approach.",
+                "prompt-change-plan": "Same as prompt-change, and also start a fresh plan for the current goal.",
+            }),
+        SettingSpec(
+            "dynamic-todo-tracking", "dynamic_todo_tracking", "bool", False,
+            cache="tools",
+            label="Todo tracking",
+            help="Expose todo_write / todo_update / todo_list backed by a session-local todo list."),
+        SettingSpec(
+            "auto-mode", "auto_mode", "bool", False,
+            label="Auto mode",
+            help="Keep calling the model through tool steps until no tool calls remain."),
+        SettingSpec(
+            "scratchpad", "scratchpad", "bool", False, cache="prompt",
+            label="Scratchpad",
+            help="Give the agent .mini/SCRATCHPAD.md and permission to create scratch files."),
+        SettingSpec(
+            "display-mode", "display_mode", "choice", "normal",
+            choices=("normal", "verbose", "collapsed"),
+            label="Display mode",
+            help="How much of the agent's working is shown.",
+            choice_help={
+                "normal": "Show user/assistant turns plus compact tool summaries, warnings and errors.",
+                "verbose": "Show full tool parameters/results, informational notes and token usage.",
+                "collapsed": "Show one live workings line that overwrites itself as work proceeds, then only the text output.",
+            }),
     )
-
 
 SPECS = _specs()
 BY_NAME = {spec.name: spec for spec in SPECS}
 ALIASES = {spec.attr: spec.name for spec in SPECS}
 ALIASES.update({"skills": "enable-skills", "subagents": "enable-subagents",
-                "ask_permission": "ask-permission"})
+                "ask_permission": "ask-permission",
+                "verbose": "display-mode"})
+
+
+def schema():
+    """Return a JSON-serialisable description of every setting + group."""
+    ordered = []
+    by_attr = {spec.attr: spec for spec in SPECS}
+    for title, attrs in SETTINGS_GROUPS:
+        rows = []
+        for name in attrs:
+            spec = by_attr.get(name) or BY_NAME[name]
+            rows.append({
+                "name": spec.name,
+                "attr": spec.attr,
+                "kind": spec.kind,
+                "default": spec.default,
+                "choices": list(spec.choices),
+                "choice_help": dict(spec.choice_help),
+                "mutable": spec.mutable,
+                "cache": spec.cache,
+                "label": spec.label or spec.name,
+                "help": spec.help,
+            })
+        ordered.append({"name": title, "settings": rows})
+    return {
+        "version": SETTINGS_VERSION,
+        "groups": ordered,
+        "immutable": [{"name": name, "label": label}
+                      for name, label in IMMUTABLE],
+        "presets": {"all": sorted(ALL_PRESET), "super": sorted(SUPER_PRESET)},
+    }
+
+
+def load_settings_file(session_dir):
+    """Load a session's settings.json (missing/corrupt -> defaults)."""
+    return Settings.load(session_dir)
+
+
+def save_settings_file(session_dir, value):
+    """Persist a Settings instance to session_dir and return settings.json."""
+    if not isinstance(value, Settings):
+        value = Settings.load(session_dir)
+    return value.save(session_dir)
 
 #: Settings that require a new process/session and are shown by /settings.
 IMMUTABLE = (
     ("tui", "fixed-screen UI"),
     ("allowed-dir", "file-tool sandbox"),
     ("cache-dir", "session storage"),
+    ("session-namespace", "session storage suffix (.mini-<name>)"),
     ("restore-session", "restore target"),
     ("load-last-session", "resume mode"),
     ("prompt", "initial prompt"),
@@ -187,7 +374,7 @@ SUPER_PRESET = {
     "background": True,
     "tool_timeout": DEFAULT_TOOL_TIMEOUT,
     "llm_timeout": DEFAULT_HTTP_TIMEOUT,
-    "verbose": False,
+    "display_mode": "normal",
     "runtime_strategy": recovery.PROMPT_CHANGE,
     "dynamic_todo_tracking": True,
     "auto_mode": True,
@@ -219,7 +406,15 @@ def parse_value(spec: SettingSpec, raw):
             raise ValueError("must be >= 0")
         return value
     if spec.kind == "choice":
-        text = str(raw).strip()
+        text = str(raw).strip().lower()
+        if spec.name == "display-mode":
+            legacy = {
+                "on": "verbose", "true": "verbose", "yes": "verbose",
+                "y": "verbose", "1": "verbose",
+                "off": "normal", "false": "normal", "no": "normal",
+                "n": "normal", "0": "normal",
+            }
+            text = legacy.get(text, text)
         if text not in spec.choices:
             raise ValueError("choose one of: " + ", ".join(spec.choices))
         return text
@@ -406,6 +601,13 @@ class Settings:
             if spec.attr == "api_key":
                 continue
             value = getattr(args, spec.attr, spec.default)
+            if spec.attr == "display_mode":
+                raw_mode = getattr(args, "display_mode", None)
+                if raw_mode in spec.choices:
+                    value = raw_mode
+                else:
+                    value = ("verbose" if getattr(args, "verbose", False)
+                             else spec.default)
             # ``None`` is the runtime "plan mode off" marker; the setting
             # itself keeps the concrete strategy that plan mode would use.
             if spec.attr == "plan_strategy" and value is None:
@@ -444,6 +646,13 @@ class Settings:
                     result.values[spec.attr] = parse_value(spec, values[spec.attr])
                 except (TypeError, ValueError):
                     pass
+        # Older settings.json files stored a boolean "verbose"; migrate it.
+        if "display_mode" not in values and "verbose" in values:
+            try:
+                result.values["display_mode"] = (
+                    "verbose" if _bool_value(values["verbose"]) else "normal")
+            except (TypeError, ValueError):
+                pass
 
         api_keys = payload.get("api_keys")
         if isinstance(api_keys, dict):
@@ -519,9 +728,31 @@ class Settings:
             != DEFAULT_TOOL_TIMEOUT,
             "llm_timeout": getattr(args, "llm_timeout", DEFAULT_HTTP_TIMEOUT)
             != DEFAULT_HTTP_TIMEOUT,
+            "prompt_cut_tokens": getattr(args, "prompt_cut_tokens", 0)
+            not in (0, None),
+            "prompt_cut_mode": getattr(
+                args, "prompt_cut_mode", prompt_cut.DEFAULT_CUT_MODE)
+            != prompt_cut.DEFAULT_CUT_MODE,
+            "prompt_cut_old_tool_chars": getattr(
+                args, "prompt_cut_old_tool_chars",
+                prompt_cut.DEFAULT_OLD_TOOL_CHARS)
+            != prompt_cut.DEFAULT_OLD_TOOL_CHARS,
+            "prompt_cut_recent_tool_chars": getattr(
+                args, "prompt_cut_recent_tool_chars",
+                prompt_cut.DEFAULT_RECENT_TOOL_CHARS)
+            != prompt_cut.DEFAULT_RECENT_TOOL_CHARS,
+            "prompt_cut_keep_tool_messages": getattr(
+                args, "prompt_cut_keep_tool_messages",
+                prompt_cut.DEFAULT_KEEP_TOOL_MESSAGES)
+            != prompt_cut.DEFAULT_KEEP_TOOL_MESSAGES,
+            "verify_context_tokens": getattr(args, "verify_context_tokens", 0)
+            not in (0, None),
             "runtime_strategy": getattr(
                 args, "runtime_strategy", recovery.DEFAULT_RUNTIME_STRATEGY)
             != recovery.DEFAULT_RUNTIME_STRATEGY,
+            "display_mode": bool(getattr(args, "_display_mode_explicit", False))
+            or getattr(args, "display_mode", None) not in (None, "normal")
+            or bool(getattr(args, "verbose", False)),
         }
         for spec in SPECS:
             if spec.attr == "api_key":
@@ -535,7 +766,13 @@ class Settings:
                 else:
                     result.values[spec.attr] = spec.default
             elif explicit.get(spec.attr):
-                result.values[spec.attr] = getattr(args, spec.attr)
+                if spec.attr == "display_mode":
+                    mode = getattr(args, "display_mode", None)
+                    if mode not in spec.choices:
+                        mode = "verbose" if getattr(args, "verbose", False) else "normal"
+                    result.values[spec.attr] = mode
+                else:
+                    result.values[spec.attr] = getattr(args, spec.attr)
             elif keep_saved_values and spec.attr in saved.values:
                 value = saved.values[spec.attr]
                 if spec.attr == "plan_strategy" and value is None:
@@ -585,6 +822,11 @@ class Settings:
                 setattr(args, "plan_strategy", None)
                 continue
             setattr(args, spec.attr, self.values.get(spec.attr, spec.default))
+        mode = self.values.get("display_mode", "normal")
+        if mode not in ("normal", "verbose", "collapsed"):
+            mode = "normal"
+        args.display_mode = mode
+        args.verbose = mode == "verbose"
         args.api_key = self.api_key or None
         return args
 
@@ -626,6 +868,9 @@ class Settings:
                 "mutable": spec.mutable,
                 "cache": spec.cache,
                 "group": GROUP_BY_ATTR.get(spec.attr, "Other"),
+                "label": spec.label or spec.name,
+                "help": spec.help,
+                "choice_help": dict(spec.choice_help),
                 "spec": spec,
             })
         return rows
@@ -643,6 +888,8 @@ def interactive_startup(args):
     A one-shot ``--prompt`` run, a non-TTY (pipes, CI) and ``--no-settings``
     must never block on input.
     """
+    if getattr(args, "protocol", False) or getattr(args, "list_sessions", False):
+        return False
     return (args.prompt is None and sys.stdin.isatty()
             and not getattr(args, "no_settings", False))
 

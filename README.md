@@ -81,6 +81,7 @@ given a reference implementation.
 | `--ask-permission` | off | ask before **every** tool call, including an ALLOW-tier shell command (`--sudo` disables all prompts) |
 | `--sudo` | off | **dangerous:** never ask. DENY-tier commands are still refused |
 | `--allowed-dir DIR` | `./` | sandbox for **file** tools (does not restrict the shell) |
+| `--full-file-access` | off | Full File Access Mode: allow file tools and shell working directories to access paths outside `--allowed-dir` (useful on SSH hosts); shell safety and permissions still apply |
 | `-s`, `--enable-shell` | off | allow shell execution (classifier always applies) |
 | `-g`, `--enable-subagents` | off | expose sub-agents as tools |
 | `--background` | off | enable background shell/sub-agent tasks and the `background` tool; needs `--enable-shell` or `--enable-subagents` |
@@ -95,17 +96,27 @@ given a reference implementation.
 | `--runtime-strategy NAME` | `normal` | `normal`, `prompt-change` or `prompt-change-plan`: recover after 3 consecutive failures of the same call/tool |
 | `--scratchpad` | off | give the agent a free-form `.mini/SCRATCHPAD.md` (plus further scratch files) for thoughts, plans and learnings |
 | `--dynamic-todo-tracking` | off | give the agent a structured session-local todo list (`todo_write` / `todo_update` / `todo_list`), independent of plan mode and the scratchpad |
-| `--compaction-strategy NAME` | `summarise` | `summarise`, `predict-files` or `predict-messages` |
+| `--compaction-strategy NAME` | `summarise` | `summarise`, `predict-files`, `predict-messages` or `continuous_memory` |
+| `--prompt-cut-tokens N` | 0 (off) | per-request prompt budget in estimated tokens; clips tool outputs (and, at the budget, large messages) without mutating persisted history |
+| `--prompt-cut-mode MODE` | `stable` | `stable`: clip each message once and keep earlier prompts byte-identical for vLLM prefix-cache reuse; `sliding`: re-clip outputs as they age (more recent detail, more cache misses) |
+| `--prompt-cut-keep-tool-messages N` | 4 | how many recent tool outputs are kept at the recent cap (`sliding`) or spared first during a hard budget reset (`stable`) |
+| `--prompt-cut-old-tool-chars N` | 1200 | max characters kept from each tool output per request in `stable` mode, or from each older tool output in `sliding` mode |
+| `--prompt-cut-recent-tool-chars N` | 8000 | `sliding` mode only: max characters kept from each recent tool output |
+| `--verify-context-tokens N` | 0 (full) | transcript token budget embedded in plan/review/verify prompts |
+| `--grounded-verify` | off | include recent tool outputs and a read-only git status/diff snapshot as evidence in the completion verifier |
+| `--verify-command CMD` | — | run CMD in `--allowed-dir` before completion verification; a non-zero exit forces the plan to be marked unfinished. Repeatable |
 | `--llm-timeout S` | `500` | HTTP timeout for LLM requests |
 | `--tool-timeout S` | `120` | timeout for a single tool call |
 | `--max-context-tokens N` | derived | input-token budget before the history is compacted |
 | `--cache-dir DIR` | `~/.cache/mini/sessions/` | where session histories are stored |
+| `--session-namespace NAME` | — | scope session storage: `.mini` becomes `.mini-NAME` (resume pointer, skills, shell-output) and the default cache dir becomes `~/.cache/mini-NAME/sessions`, e.g. `bench` / `dev`; `$MINI_CODE_SESSION_NAMESPACE` is the fallback |
 | `--no-settings` | off | do not load, prompt for, or save session settings (useful for CI/benchmark runs) |
 | `--restore-session PATH` | — | continue a specific previous session |
 | `-l`, `--load-last-session` | off | continue the session recorded in the `.mini` pointer |
 | `--all` | off | `--plan --enable-subagents --enable-shell --skills --auto-mode --sudo --background` |
 | `--all-last` | off | `--all` + `--load-last-session` |
-| `--verbose` | off | print full detail (default: user/assistant turns, token usage, tool calls only) |
+| `--display-mode MODE` | `normal` | `normal` (turns + compact tool summaries), `verbose` (full tool detail, notes and usage), or `collapsed` (one live workings line overwritten as work proceeds, then only the text output) |
+| `--verbose` | off | alias for `--display-mode verbose` |
 | `-h`, `--help` | — | show the built-in help |
 
 ## Available tools
@@ -208,7 +219,7 @@ steps; it shows the last/current blocking activity rather than live-during the c
 | `/plan` | show the current goal + plan (plan mode only) |
 | `/todo` | show the dynamic todo list; `/todo clear` empties it |
 | `/image <path>` | stage a PNG/JPEG/WEBP/GIF for the next message; `/image clear` removes staged images |
-| `/context` | show how the context window is used: tokens and percentages by category (system prompt, user/assistant messages, tool calls/outputs, reasoning, overhead) |
+| `/context` | show how the context window is used: tokens and percentages by category (system prompt, skill.md files, user/assistant messages, tool calls, reasoning, overhead, and tool outputs split by tool) |
 | `/background [id]` | show foreground activity + background tasks, or one task's output tail |
 | `/settings [name|number] [value]` | show or change session settings; bare `/settings` opens the settings prompt |
 | `/expand [n]` | show the full detail of the nth most recent tool call (default: the last one) |
@@ -302,8 +313,8 @@ Cache-impacting edits from the plain `settings>` prompt are staged until you typ
 In the fixed TUI the centered, unboxed ASCII mark and tagline (the same mark used by
 `--tui off`) sit above the session view and stay visible in the settings views. The
 settings table is a navigable overlay grouped into Model & connection, Generation,
-Planning, Compaction, Tools & permissions, Runtime limits, Display, Agent behaviour
-and Immutable/session sections (so e.g. `verbose` lives under Display). It starts at
+Planning, Compaction, Tools & permissions, Runtime limits, Agent behaviour, Display
+and Immutable/session sections (so Display, including `display-mode`, comes last). It starts at
 the first setting and scrolls with the selection. Up/down or numbers select;
 left/right toggle an on/off setting or rotate through a fixed-choice setting
 (such as `plan-strategy`) in place. Values equal to their built-in default are marked
@@ -322,6 +333,20 @@ mode is its own on/off setting;
 the plan strategy keeps a concrete value even while plan mode is off, and changing
 the strategy does not turn plan mode on. Changing the TUI, paths, the custom system
 prompt or the initial prompt is not allowed mid-session.
+
+## Fine-tuning data export
+
+Every session now writes a sidecar `events.jsonl` next to its history files
+(exact LLM requests/responses, settings changes, message provenance,
+tool/permission metadata, compaction/reset records) and a content-addressed
+`event_blobs/` store. Export clean JSONL from any session with:
+
+```bash
+mini-code --export-training <session-dir|session-id> --export-out train.jsonl
+```
+
+See [docs/TRAINING.md](docs/TRAINING.md) for modes (`exact` vs `transcript`),
+compaction handling and options.
 
 ## Development
 
@@ -345,6 +370,11 @@ Everything beyond this README lives in [`docs/`](docs/):
 | --- | --- |
 | [**docs/README_DEV.md**](docs/README_DEV.md) | developer guide — local setup, repository layout, linting, the test suite, CI and the release / PyPI upload process |
 | [**docs/ARCHITECTURE.md**](docs/ARCHITECTURE.md) | design — module layout, on-disk conversation state (`history_{n}.json`, `summary_history.json`, usage files), the sub-agent framework and how to extend it |
+| [**docs/TRAINING.md**](docs/TRAINING.md) | session event log (`events.jsonl`) and clean fine-tuning JSONL export (`--export-training`, `mini_code_cli.training`) including compaction handling |
+| [**docs/PROTOCOL.md**](docs/PROTOCOL.md) | headless NDJSON protocol mode (`--protocol`) and external tool providers (`--tools-dir`) |
+| [**docs/SETTINGS.md**](docs/SETTINGS.md) | session settings schema, help text, choices, `settings.json` helpers and presets |
+| [**README_PROMPT_BUDGET.md**](README_PROMPT_BUDGET.md) | per-request prompt cutting, bounded verification prompts and tool-grounded completion checks |
+| [**docs/PROVIDERS.md**](docs/PROVIDERS.md) | named global model providers (`providers.json`, `--provider`, protocol `providers.*` commands) |
 
 This README stays the user-facing entry point (install, CLI flags, tools, sub-agents,
 in-session commands, modes &amp; safety); the two documents above go deeper on the developer
@@ -360,11 +390,12 @@ command into one of three tiers:
 | Tier | Examples | What happens |
 | --- | --- | --- |
 | **DENY** | `rm -rf /`, `dd of=/dev/...`, `mkfs.*`, fork bombs | refused outright, never run |
-| **ASK** | `rm file`, `sudo ...`, `chmod`, `curl ... \| sh` | requires your confirmation |
-| **ALLOW** | `ls`, `cat`, `git status` | runs without prompting |
+| **ASK** | `rm file`, `git ...`, `sudo ...`, `chmod`, `curl ... \| sh` | requires your confirmation |
+| **ALLOW** | `ls`, `cat`, `python -m pytest` | runs without prompting |
 
-`--sudo` removes the confirmation prompts (ASK tier and `--ask-permission`); DENY commands are
-still refused. With no flags, an ASK-tier command prompts and an ALLOW-tier one runs unaided.
+`--sudo` removes the confirmation prompts (ASK tier, git commands and `--ask-permission`);
+DENY commands are still refused. With no flags, an ASK-tier command prompts and an
+ALLOW-tier one runs unaided.
 
 > [!WARNING]
 > The classifier is **always enforced** — even in auto-mode and with `--sudo` — so the agent
@@ -506,19 +537,29 @@ waiting on) is kept verbatim after the summary. So a compaction that fires just 
 instruction cannot swallow it — the model still answers what you asked, and the turn stays in
 the session file, in `/history` and in a later restore.
 
-`--compaction-strategy` chooses what else survives besides the summary:
+`--compaction-strategy` chooses how history is handled at the context budget:
 
-| Strategy | Messages after compaction |
+| Strategy | Messages after rollover |
 | --- | --- |
 | `summarise` (default) | `system`, `summary`, `plan`, `current turn` |
 | `predict-files` | `system`, `summary`, predicted read-only tool calls + results, `plan`, `current turn` |
 | `predict-messages` | `system`, `summary`, original messages the model names by index, `plan`, `current turn` |
+| `continuous_memory` | `system`, deterministic checkpoint, `plan`, `current turn` — **no summary call** |
 
 `predict-files` asks the model which files it needs to re-read and executes only the read-only
 tools (`read_file`, `grep`, `glob`) it predicts; `predict-messages` asks for a JSON array of
 0-based message indexes to keep verbatim. Both predictions are one extra tool-free (or
 read-only-tool) LLM call, are billed normally, and are capped so they cannot refill the context
 they just freed. A failed prediction degrades to the plain summary.
+
+`continuous_memory` does not summarise or discard history. Every message is appended in full
+(before prompt cutting clips the request copy) to the session's append-only
+`continuous_memory.jsonl` log. When the transcript reaches the context budget, older turns are
+paged out of the active prompt and replaced with a checkpoint; no summariser LLM call is made.
+The `memory_search`, `memory_read` and `memory_tail` tools are registered from the start of the
+session so the model can retrieve exact old decisions, commands, tool outputs and errors on
+demand. The log survives compaction and session restore, and `/reset` does not delete entries
+from it.
 
 Because a rollover leaves no trace in the transcript (the old turns really are gone), the
 console says in plain terms what happened — all of it without `--verbose`:
@@ -652,7 +693,7 @@ If you use `mini-code-cli` in your research or writing, please cite it:
   author       = {Rozanov, Nikolai},
   title        = {mini-code-cli: A minimal, dependency-light coding agent},
   year         = {2026},
-  version      = {0.3.0.1},
+  version      = {0.3.12.0},
   howpublished = {\url{https://github.com/ai-nikolai/mini-code-cli}},
   note         = {A no-bloat, dependency-light agent CLI for experimenting.}
 }

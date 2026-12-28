@@ -26,6 +26,8 @@ suite.
 | `prompts.py` | Builds the system prompt (tool list, allowed-dir note, plan-mode / open-plan / scratchpad instructions) and the compaction / plan / strategy prompts. |
 | `tools.py` | The tool *functions* the model can call (`read_file`, `write_file`, `edit`, `grep`, `glob`, `web_search`, `read_website`, `run_shell_command`) plus `util_get_tools` / `util_get_tools_dict` which introspect their signatures into an OpenAI-style tool schema. Filesystem tool results are bounded (100k chars; glob also 2000 matches), and `read_website` accepts only public http/https URLs (no `file://` or private/link-local hosts unless `MINI_CODE_ALLOW_PRIVATE_URLS=1`). Every tool returns a string and never raises; optional parameters (a line range for `read_file`, `recursive`/`include` for `grep`, `root` for `glob`, `replace_all` for `edit`, `cwd` for the shell, ...) all have safe defaults, and the schema type is inferred from a parameter's annotation *or* its default so integer/boolean knobs are not advertised as strings. |
 | `persistence.py` | Everything about session histories on disk: `history_{n}.json` segments, the flat `summary_history.json` recorder, per-segment `usage_{n}.json` + `total_usage.json`, atomic JSON writes, segment listing/cleanup (`history_segment_indices`, `delete_segments_above`) and the restore/`find_last_session` helpers. The loaders never raise (they report `None`/zeros), and a restore accepts *only* the layout described below. |
+| `event_log.py` | Append-only sidecar session event log (`events.jsonl`) and content-addressed JSON blobs (`event_blobs/`): config snapshots, settings changes, exact LLM requests/responses, message provenance, tool/permission metadata, compaction and reset records. Never stores API keys; write failures are non-fatal. |
+| `training.py` | Clean fine-tuning JSONL export (`--export-training`): exact-request mode from the event log and reconstructed-transcript mode across history segments/compaction rollovers. See [TRAINING.md](TRAINING.md). |
 | `sandbox.py` | The `--allowed-dir` filesystem sandbox (`is_within_allowed_dir`, `tool_paths_are_allowed`), using `os.path.realpath` to defeat symlinks / `..`. |
 | `permissions.py` | Pure "does this tool call need a prompt?" helpers (`needs_permission`, `shell_forces_ask_permission`, `sudo_disables_prompts`). |
 | `runner.py` | `call_function_with_timeout` -- runs a tool with a hard wall-clock limit via `SIGALRM`. |
@@ -43,6 +45,8 @@ suite.
 | `tokens.py` | Token accounting: `estimate_messages_tokens`, `project_input_tokens` (the projection that drives compaction) and `accumulate_usage`. Stdlib only, no I/O, so the budget maths is unit-testable. |
 | `skills.py` | The optional skills feature (`--skills`): the `.mini` directory of `skill.md` files, the `SKILLS.md` summary, and the `list_skills` / `read_skill` / `create_skill` / `run_skill` tools. Script execution stays inside the skill directory and is never run through a shell. |
 | `utils.py` | `call_openai_server` (the one place we make HTTP calls, via stdlib `urllib`) and `determine_vllm_model`. |
+| `protocol.py` | Headless NDJSON protocol mode (`--protocol`): `ProtocolConsole` (renders the agent loop as events, reads commands from stdin), request/response permissions and choices, cancellation, `--list-sessions` and session metadata (`session_info.json`). See [PROTOCOL.md](PROTOCOL.md). |
+| `tool_registry.py` | Extensible tool registry and external `--tools-dir` providers (`ToolRegistry`, `FileToolProvider`, `Provider`). |
 | `subagents/` | The pluggable sub-agent framework (see §2). |
 
 ### Conversation state on disk
@@ -66,6 +70,10 @@ A session owns a folder under `cache_dir/{session_id}/` and keeps:
   survives a compaction (which starts a new segment).
 * **`total_usage.json`** -- the whole-session token usage, accumulated across
   every still-available `usage_{n}.json`.
+* **`events.jsonl` / `event_blobs/`** -- optional audit/training sidecars: exact
+  LLM requests/responses, settings-change history, message provenance,
+  tool/permission metadata, compaction and reset records (see [TRAINING.md](TRAINING.md)).
+  The restorable contract above does not depend on them.
 
 `start_new_session` writes all four files straight away, so a session this version creates is
 a complete, restorable folder even if the process dies before the first quit.
