@@ -98,6 +98,12 @@ Each event has a `type`. Common events:
 | `pong`, `error`, `ack` | Transport acknowledgements / diagnostics. |
 | `farewell`, `shutdown` | End-of-session events. |
 
+Transcript entries (`ready.transcript` and `transcript.get`) carry
+`created_at` (epoch seconds) when mini-code recorded the message, so a resumed
+session — a client reattaching, an SSH session restored on open — can show when
+each turn happened. The field is transcript-only: it is stripped before a
+request is sent to the model.
+
 If stdin reaches EOF (the frontend or SSH connection went away), the pending
 turn is cancelled and the process persists the session and exits. Sessions are
 persisted after every turn, so a dropped transport can be resumed with

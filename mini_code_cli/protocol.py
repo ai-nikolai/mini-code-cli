@@ -827,6 +827,8 @@ def _export_message(message):
     role = message.get("role", "unknown")
     content = media.content_text(message.get("content"))
     entry = {"role": role, "content": content or ""}
+    if message.get("created_at") is not None:
+        entry["created_at"] = message.get("created_at")
     if message.get("tool_call_id"):
         entry["tool_call_id"] = message.get("tool_call_id")
     calls = message.get("tool_calls") or []

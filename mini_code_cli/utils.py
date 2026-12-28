@@ -585,6 +585,24 @@ def prepared_headers_copy(headers):
     return dict(headers or {})
 
 
+#: Transcript-only keys kept for the CLI/UI (and clients reading the exported
+#: transcript); they must never reach an OpenAI-compatible endpoint.
+UI_ONLY_MESSAGE_KEYS = ("created_at",)
+
+
+def _request_messages(messages):
+    """Drop transcript-only keys before a message is sent to the model."""
+    cleaned = []
+    for message in messages:
+        if isinstance(message, dict) and any(
+                key in message for key in UI_ONLY_MESSAGE_KEYS):
+            cleaned.append({key: value for key, value in message.items()
+                            if key not in UI_ONLY_MESSAGE_KEYS})
+        else:
+            cleaned.append(message)
+    return cleaned
+
+
 def call_openai_server(messages, max_tokens=2048, temperature=0.0, model="default",
                        server_url=None, api_key=None, tools=None, timeout=300,
                        console=None, stream_callback=None, cancel_check=None):
@@ -628,7 +646,7 @@ def call_openai_server(messages, max_tokens=2048, temperature=0.0, model="defaul
     # unexpected keys.
     payload = {
         "model": model,
-        "messages": media.materialize_messages(messages),
+        "messages": media.materialize_messages(_request_messages(messages)),
         "temperature": temperature,
     }
 

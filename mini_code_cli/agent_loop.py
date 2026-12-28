@@ -910,6 +910,19 @@ def build_console(args):
     return (tui_mod.TuiConsole() if use_tui else ui.console), mode
 
 
+def _stamp_message(message):
+    """Record when a message entered the transcript.
+
+    Persisted with the message, so a resumed session (and any client reading
+    the exported transcript, e.g. SuperAgent over SSH) can show when each turn
+    happened. Never sent to the model: ``utils`` drops it when building the
+    request payload.
+    """
+    if isinstance(message, dict) and "created_at" not in message:
+        message["created_at"] = time.time()
+    return message
+
+
 class AgentSession:
     """A single interactive agent session.
 
@@ -2636,7 +2649,7 @@ class AgentSession:
             pass
 
     def _append_message(self, message, source="unknown", **meta):
-        self.messages.append(message)
+        self.messages.append(_stamp_message(message))
         self._log_message_at(len(self.messages) - 1, message, source, **meta)
         return message
 
@@ -5387,7 +5400,7 @@ class AgentSession:
         if reasoning_content is not None:
             assistant_message["reasoning_content"] = reasoning_content
         dropped_final = not keep_final_response and not tool_calls
-        self.messages.append(assistant_message)
+        self.messages.append(_stamp_message(assistant_message))
         if not dropped_final:
             self._log_message_at(
                 len(self.messages) - 1, assistant_message, "assistant",
