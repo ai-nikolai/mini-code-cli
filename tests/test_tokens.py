@@ -237,9 +237,19 @@ class TokenEstimateTest(unittest.TestCase):
             {"role": "user", "content": "U" * 40},
             {"role": "assistant", "content": "A" * 40,
              "reasoning_content": "R" * 40,
-             "tool_calls": [{"id": "c1", "function": {
-                 "name": "read_file", "arguments": "{}"}}]},
+             "tool_calls": [
+                 {"id": "c1", "function": {
+                     "name": "read_file", "arguments": "{}"}},
+                 {"id": "c2", "function": {
+                     "name": "read_skill",
+                     "arguments": '{"skill_name": "demo"}'}},
+                 {"id": "c3", "function": {
+                     "name": "run_shell_command",
+                     "arguments": '{"command": "ls"}'}},
+             ]},
             {"role": "tool", "tool_call_id": "c1", "content": "T" * 400},
+            {"role": "tool", "tool_call_id": "c2", "content": "K" * 200},
+            {"role": "tool", "tool_call_id": "c3", "content": "O" * 100},
         ]
         breakdown = tokens.context_breakdown(messages)
         self.assertEqual(sum(breakdown.values()),
@@ -248,8 +258,19 @@ class TokenEstimateTest(unittest.TestCase):
         self.assertGreater(breakdown["user messages"], 0)
         self.assertGreater(breakdown["assistant messages"], 0)
         self.assertGreater(breakdown["tool calls"], 0)
-        self.assertGreater(breakdown["tool outputs"], 0)
         self.assertGreater(breakdown["reasoning"], 0)
+        self.assertGreater(breakdown["skill.md files"], 0)
+        self.assertGreater(breakdown["tool output: read_file"], 0)
+        self.assertGreater(breakdown["tool output: run_shell_command"], 0)
+        self.assertNotIn("tool output: unknown", breakdown)
+
+    def test_reconciled_breakdown_reports_projection_overhead(self):
+        messages = [{"role": "user", "content": "hi"}]
+        breakdown, total = tokens.reconciled_context_breakdown(
+            messages, projected_tokens=500)
+        self.assertEqual(total, 500)
+        self.assertEqual(sum(breakdown.values()), 500)
+        self.assertGreater(breakdown["request overhead"], 0)
 
     def test_context_breakdown_of_an_empty_transcript_is_empty(self):
         self.assertEqual(sum(tokens.context_breakdown([]).values()), 0)

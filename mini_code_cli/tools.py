@@ -30,6 +30,7 @@ import tempfile
 import urllib.parse
 import urllib.request
 
+from . import persistence
 from .config import SESSION_DIRNAME
 
 # Default timeout (seconds) for a single tool invocation. Mirrors the CLI's
@@ -99,7 +100,10 @@ def _save_shell_output(text, cwd=None):
     with ``read_file`` after the shell result was capped.
     """
     base = os.path.abspath(cwd or os.getcwd())
-    directory = os.path.join(base, SESSION_DIRNAME, SHELL_OUTPUT_DIRNAME)
+    # Read at call time so --session-namespace (.mini-bench, .mini-dev, ...)
+    # moves the shell-output folder together with the resume pointer.
+    directory = os.path.join(base, persistence.SESSION_DIRNAME,
+                             SHELL_OUTPUT_DIRNAME)
     try:
         os.makedirs(directory, exist_ok=True)
         handle = tempfile.NamedTemporaryFile(
@@ -955,22 +959,58 @@ def run_shell_command(command, timeout: int = DEFAULT_TOOL_TIMEOUT, cwd=None,
     if not command.strip():
         return "Error: command must not be empty."
     cwd = _coerce_text(cwd) or None
+    process = None
     try:
-        result = subprocess.run(command, shell=True, capture_output=True, text=True,
-                                timeout=_coerce_timeout(timeout), cwd=cwd, check=False)
-        output = result.stdout or ""
-        if result.stderr:
-            output += "\nSTDERR:\n" + result.stderr
+        # Own process group so a timeout or cancellation can kill the whole
+        # shell pipeline, not just the outer shell process.
+        process = subprocess.Popen(
+            command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, cwd=cwd, start_new_session=True)
+        try:
+            stdout, stderr = process.communicate(
+                timeout=_coerce_timeout(timeout))
+        except subprocess.TimeoutExpired:
+            _terminate_process_tree(process)
+            try:
+                process.communicate(timeout=1)
+            except Exception:
+                pass
+            return (f"Error: command timed out after "
+                    f"{_coerce_timeout(timeout)} seconds: {command!r}")
+        except BaseException:
+            _terminate_process_tree(process)
+            try:
+                process.communicate(timeout=1)
+            except Exception:
+                pass
+            raise
+        output = stdout or ""
+        if stderr:
+            output += "\nSTDERR:\n" + stderr
         output = output.strip()
-        if result.returncode != 0:
-            output += f"\nEXIT CODE: {result.returncode}"
+        if process.returncode != 0:
+            output += f"\nEXIT CODE: {process.returncode}"
         if not output:
-            output = f"Command produced no output (exit code {result.returncode})."
+            output = f"Command produced no output (exit code {process.returncode})."
         return _cap_shell_output(output, cwd)
-    except subprocess.TimeoutExpired:
-        return f"Error: command timed out after {_coerce_timeout(timeout)} seconds: {command!r}"
     except Exception as e:
         return f"Error: {e}"
+
+
+def _terminate_process_tree(process):
+    """Best-effort kill of a process and its whole process group."""
+    if process is None:
+        return
+    try:
+        if os.name != "nt":
+            try:
+                os.killpg(os.getpgid(process.pid), 9)
+            except (OSError, ProcessLookupError):
+                pass
+        if process.poll() is None:
+            process.kill()
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------

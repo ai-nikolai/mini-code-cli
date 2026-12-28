@@ -98,7 +98,10 @@ class _SessionCase(unittest.TestCase):
         directory = self.session_dir(session)
         texts = {}
         for name in sorted(os.listdir(directory)):
-            with open(os.path.join(directory, name), "r", encoding="utf-8") as f:
+            path = os.path.join(directory, name)
+            if not os.path.isfile(path):
+                continue
+            with open(path, "r", encoding="utf-8") as f:
                 texts[name] = f.read()
         return texts
 
@@ -242,7 +245,7 @@ class SlashCommandTest(_SessionCase):
         out = self.output()
         self.assertIn("Context usage", out)
         self.assertIn("system prompt", out)
-        self.assertIn("tool outputs", out)
+        self.assertIn("tool output: read_file", out)
         self.assertIn("Used (estimate)", out)
         self.assertIn("% window", out)
         self.assertIn("% used", out)
@@ -919,6 +922,9 @@ class ClassifyCommandTest(unittest.TestCase):
         "chown root file",
         "sudo apt install cowsay",
         "find . -name '*.tmp' -delete",
+        "git status",
+        "git commit -m 'save work'",
+        "cd repo && git push",
     ]
     ALLOW = [
         "ls -la",
@@ -926,7 +932,7 @@ class ClassifyCommandTest(unittest.TestCase):
         "grep -n apple fruit.txt",
         "python -m pytest tests/ -q",
         "echo hi | tr a-z A-Z",
-        "git status",
+        "echo git status",
     ]
 
     def test_deny_tier(self):
@@ -954,6 +960,14 @@ class ClassifyCommandTest(unittest.TestCase):
     def test_a_list_of_argv_is_joined_before_classifying(self):
         tier, _ = shell_safety_utils.classify_command(["rm", "-rf", "/"])
         self.assertEqual(tier, shell_safety_utils.DENY)
+
+    def test_git_command_detection_is_command_position_aware(self):
+        self.assertTrue(shell_safety_utils.is_git_command("git status"))
+        self.assertTrue(shell_safety_utils.is_git_command("cd x && git push"))
+        self.assertTrue(shell_safety_utils.is_git_command("FOO=1 git log"))
+        self.assertTrue(shell_safety_utils.is_git_command("/usr/bin/git fetch"))
+        self.assertFalse(shell_safety_utils.is_git_command("echo git status"))
+        self.assertFalse(shell_safety_utils.is_git_command("digit --help"))
 
     def test_tiers_are_mutually_exclusive(self):
         for cmd in self.DENY + self.ASK + self.ALLOW:
@@ -1120,6 +1134,40 @@ class CompactionEdgeCaseTest(unittest.TestCase):
         self.assertIn("Mechanical fallback summary", out[1]["content"])
         self.assertIn("mechanical fallback summary", self.output())
 
+
+
+class ConsoleDisplayModeTest(unittest.TestCase):
+    def test_collapsed_mode_shows_workings_on_one_overwritten_line(self):
+        stream = io.StringIO()
+        console = ui.Console(stream=stream, color=True, unicode=True, width=40,
+                             verbose=False, display_mode="collapsed")
+        console.tool_call_display("read_file", {"file_path": "a.py"}, "ok",
+                                  transient=True)
+        first = stream.getvalue()
+        self.assertIn("read_file", first)
+        self.assertEqual(len(first.splitlines()), 1)
+        console.tool_call_display("grep", {"pattern": "needle"}, "ok",
+                                  transient=True)
+        second = stream.getvalue()
+        self.assertIn("\x1b[1A", second)
+        self.assertIn("\x1b[1M", second)
+        self.assertIn("grep", second)
+        self.assertNotIn("\n    tool", second)
+        before_usage = stream.getvalue()
+        console.usage_line({"prompt_tokens": 10, "completion_tokens": 2,
+                            "total_tokens": 12})
+        self.assertEqual(stream.getvalue(), before_usage)
+        console.turn("Assistant", "final answer")
+        self.assertIn("final answer", stream.getvalue())
+
+    def test_normal_mode_keeps_persistent_tool_summary(self):
+        stream = io.StringIO()
+        console = ui.Console(stream=stream, color=False, unicode=False,
+                             verbose=False)
+        console.tool_call_display("read_file", {"file_path": "a.py"}, "ok",
+                                  transient=True)
+        self.assertIn("tool", stream.getvalue())
+        self.assertIn("read_file", stream.getvalue())
 
 
 # ---------------------------------------------------------------------------

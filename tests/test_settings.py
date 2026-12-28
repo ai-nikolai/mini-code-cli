@@ -182,6 +182,50 @@ class SettingsStoreTest(unittest.TestCase):
         self.assertFalse(value.values["plan"])
         self.assertEqual(value.values["plan_strategy"], "open-plan")
 
+    def test_schema_help_metadata_and_settings_file_helpers(self):
+        schema = settings.schema()
+        groups = {group["name"]: group["settings"]
+                  for group in schema["groups"]}
+        self.assertIn("Model & connection", groups)
+        for rows in groups.values():
+            for row in rows:
+                self.assertTrue(row["label"])
+                self.assertTrue(row["help"])
+                if row["choices"]:
+                    self.assertEqual(set(row["choice_help"]),
+                                     set(row["choices"]))
+        value = settings.Settings()
+        value.values["model"] = "schema-model"
+        path = settings.save_settings_file(self.session, value)
+        self.assertTrue(path.endswith("settings.json"))
+        loaded = settings.load_settings_file(self.session)
+        self.assertEqual(loaded.values["model"], "schema-model")
+
+    def test_nested_host_session_directories_are_discoverable(self):
+        from mini_code_cli import persistence, protocol
+        host_session = os.path.join(
+            self.cache, "hosts", "remote-host", "host-session-1")
+        os.makedirs(host_session)
+        messages = [{"role": "system", "content": "sys"},
+                    {"role": "user", "content": "nested hello"},
+                    {"role": "assistant", "content": "hi"}]
+        persistence.save_history(
+            messages, self.cache, os.path.join("hosts", "remote-host",
+                                               "host-session-1"), 0)
+        persistence.save_summary(
+            [{"turn": 1, "what": "assistant", "history_file": 0,
+              "index": 2}], self.cache,
+            os.path.join("hosts", "remote-host", "host-session-1"))
+        sessions = protocol.list_sessions(self.cache)
+        found = [row for row in sessions if row["id"] == "host-session-1"]
+        self.assertTrue(found)
+        self.assertEqual(os.path.realpath(found[0]["path"]),
+                         os.path.realpath(host_session))
+        resolved = persistence.resolve_session_dir(
+            "host-session-1", self.cache)
+        self.assertEqual(os.path.realpath(resolved),
+                         os.path.realpath(host_session))
+
     def test_default_plan_does_not_imply_plan_mode(self):
         args = make_args(self.cache, self.cache)
         args.plan = False
@@ -665,14 +709,14 @@ class NewSessionWizardTest(unittest.TestCase):
         second_console = silent_console()
         second = AgentSession(second_args, console=second_console,
                               defer_model=True)
-        self.assertFalse(second_console.verbose)
+        self.assertEqual(second_console.display_mode, "normal")
 
         second.start_new_session()
         self.assertEqual(second.model, "previous-model")
         self.assertEqual(second.settings.values["temperature"], 1.0)
         self.assertNotEqual(second.args.max_tokens, 1000)
-        self.assertFalse(second.settings.values["verbose"])
-        self.assertFalse(second_console.verbose)
+        self.assertEqual(second.settings.values["display_mode"], "normal")
+        self.assertEqual(second_console.display_mode, "normal")
         self.assertEqual(second.api_key, "previous-key")
 
     def test_restore_adopts_the_restored_session_settings(self):
@@ -798,6 +842,25 @@ class SettingsCommandTest(unittest.TestCase):
         self.assertEqual(self.session.settings.values["plan_strategy"],
                          "plan-verify-step")
 
+    def test_full_file_access_setting_toggles_sandbox_live(self):
+        rows = {row["name"]: row for row in self.session.settings.rows()}
+        self.assertEqual(rows["full-file-access"]["group"],
+                         "Tools & permissions")
+        self.assertEqual(rows["full-file-access"]["label"],
+                         "Full File Access Mode")
+        self.console.read_line = mock.Mock(return_value="y")
+        self.session._handle_settings_command("full-file-access on")
+        self.assertTrue(self.session.args.full_file_access)
+        self.assertTrue(self.session.full_file_access)
+        self.assertIn("FULL FILE ACCESS MODE",
+                      self.session.messages[0]["content"])
+        self.console.read_line = mock.Mock(return_value="y")
+        self.session._handle_settings_command("full-file-access off")
+        self.assertFalse(self.session.args.full_file_access)
+        self.assertFalse(self.session.full_file_access)
+        self.assertNotIn("FULL FILE ACCESS MODE",
+                         self.session.messages[0]["content"])
+
     def test_strict_verify_and_runtime_strategy_apply_at_runtime(self):
         self.session._handle_settings_command("strict-verify on")
         self.assertTrue(self.session.strict_verify)
@@ -831,7 +894,9 @@ class SettingsCommandTest(unittest.TestCase):
         self.assertEqual(rows["strict-verify"]["group"], "Planning")
         self.assertEqual(rows["runtime-strategy"]["group"], "Agent behaviour")
         self.assertEqual(rows["dynamic-todo-tracking"]["group"], "Agent behaviour")
-        self.assertEqual(rows["verbose"]["group"], "Display")
+        self.assertEqual(rows["display-mode"]["group"], "Display")
+        self.assertEqual(rows["display-mode"]["spec"].choices,
+                         ("normal", "verbose", "collapsed"))
         self.assertEqual(rows["auto-mode"]["group"], "Agent behaviour")
         self.assertEqual(rows["enable-shell"]["group"], "Tools & permissions")
         self.assertIn("normal",
@@ -846,7 +911,31 @@ class SettingsCommandTest(unittest.TestCase):
                       "Tools & permissions:", "Runtime limits:", "Display:",
                       "Agent behaviour:", "Immutable / session:"):
             self.assertIn(group, table)
-        self.assertLess(table.index("Display:"), table.index("Agent behaviour:"))
+        self.assertGreater(table.index("Display:"), table.index("Agent behaviour:"))
+        self.assertLess(table.index("Display:"), table.index("Immutable / session:"))
+
+    def test_display_mode_choices_legacy_alias_and_old_settings_migration(self):
+        self.session._handle_settings_command("display-mode collapsed")
+        self.assertEqual(self.session.display_mode, "collapsed")
+        self.assertEqual(self.session.console.display_mode, "collapsed")
+        self.assertFalse(self.session.console.verbose)
+        self.session._handle_settings_command("verbose on")
+        self.assertEqual(self.session.display_mode, "verbose")
+        self.assertTrue(self.session.console.verbose)
+        self.session._handle_settings_command("verbose off")
+        self.assertEqual(self.session.display_mode, "normal")
+        # Older settings.json files with a boolean verbose migrate cleanly.
+        import json
+        directory = tempfile.mkdtemp()
+        try:
+            os.makedirs(directory, exist_ok=True)
+            with open(os.path.join(directory, "settings.json"), "w",
+                      encoding="utf-8") as handle:
+                json.dump({"version": 2, "values": {"verbose": True}}, handle)
+            loaded = settings.Settings.load(directory)
+            self.assertEqual(loaded.values["display_mode"], "verbose")
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
 
     def test_default_values_are_marked_in_the_table(self):
         rows = {row["name"]: row for row in self.session.settings.rows()}

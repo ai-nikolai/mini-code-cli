@@ -34,7 +34,8 @@ from .tokens import CHARS_PER_TOKEN
 
 def system_prompt(tools_dict=None, allowed_dir=None, plan_mode=False, skills_dir=None,
                   session_dir=None, scratchpad_path=None, scratchpad_dir=None,
-                  open_plan_path=None, todo_path=None):
+                  open_plan_path=None, todo_path=None, continuous_memory=False,
+                  full_file_access=False):
     """
     Takes a list of tool names and returns a system prompt string.
 
@@ -69,7 +70,12 @@ def system_prompt(tools_dict=None, allowed_dir=None, plan_mode=False, skills_dir
 
 
     allowed_dir_prompt = ""
-    if allowed_dir:
+    if full_file_access and allowed_dir:
+        allowed_dir_prompt = (
+            "\nFULL FILE ACCESS MODE: The working directory is: "
+            f"{allowed_dir}. You may read, write, edit and search files "
+            "anywhere on this machine, including paths outside that directory.")
+    elif allowed_dir:
         allowed_dir_prompt = f"\nThe path you are allowed to operate in is called: {allowed_dir}"
 
     skills_prompt = ""
@@ -80,13 +86,16 @@ def system_prompt(tools_dict=None, allowed_dir=None, plan_mode=False, skills_dir
     if open_plan_path:
         plan_mode_prompt = "\n" + open_plan_instructions(open_plan_path)
     elif plan_mode:
-        plan_mode_prompt = "\n" + plan_instructions(session_dir)
+        plan_mode_prompt = "\n" + plan_instructions(
+            session_dir, full_file_access=full_file_access)
 
     scratchpad_prompt = ""
     if scratchpad_path:
         scratchpad_prompt = "\n" + scratchpad_instructions(scratchpad_path,
                                                             scratchpad_dir)
     todo_prompt = "\n" + todo_instructions(todo_path) if todo_path else ""
+    memory_prompt = ("\n" + continuous_memory_instructions()
+                     if continuous_memory else "")
 
     # The closing "do not create extra .md files" rule has an explicit
     # exception for the agent-owned files this run advertises.
@@ -99,13 +108,13 @@ def system_prompt(tools_dict=None, allowed_dir=None, plan_mode=False, skills_dir
 
     prompt = f"""
 {base_prompt}
-{tool_descriptions}{end_prompt}{allowed_dir_prompt}{plan_mode_prompt}{scratchpad_prompt}{todo_prompt}{skills_prompt}
+{tool_descriptions}{end_prompt}{allowed_dir_prompt}{plan_mode_prompt}{scratchpad_prompt}{todo_prompt}{skills_prompt}{memory_prompt}
 Important: Follow the user instruction. Do not create additional .md files (unless asked to do so).{extra_files_note} Do not create unit tests (unless asked to do so), etc.
 """
     return prompt.strip()
 
 
-def plan_instructions(session_dir=None):
+def plan_instructions(session_dir=None, full_file_access=False):
     """The extra system-prompt block appended when ``--plan`` mode is enabled.
 
     Explains that the loop -- not the agent -- maintains a human-readable plan
@@ -137,10 +146,13 @@ def plan_instructions(session_dir=None):
         "then emit a one-line summary that is EITHER 'ALL TASKS DONE. Go back to "
         "user.' OR 'TASKS still in progress.' (if any task is outstanding, list "
         "which ones). That summary is written to disk, re-sent to you, and you "
-        "run one more pass through the main agent.\n"
-        "You do NOT write or edit these files yourself (no tool does, and they "
-        "live outside the directory you are allowed to operate in); just carry "
-        "out the plan. When asked to produce the plan, output concrete, ordered "
+        "run one more pass through the main agent.\n" +
+        ("You do NOT write or edit these files yourself; just carry out the "
+         "plan." if full_file_access else
+         "You do NOT write or edit these files yourself (no tool does, and they "
+         "live outside the directory you are allowed to operate in); just carry "
+         "out the plan.") +
+        " When asked to produce the plan, output concrete, ordered "
         "steps (markdown numbered list) that accomplish ONLY the current goal."
     )
 
@@ -204,6 +216,25 @@ def todo_instructions(todo_path):
         "- Update the list as work progresses instead of relying on prose. It "
         "is working state stored in the session cache, not a project file.\n"
         f"(Store: {todo_path})"
+    )
+
+
+def continuous_memory_instructions():
+    """The extra system-prompt block when continuous memory is enabled.
+
+    The log is the complete append-only history; compaction pages older turns
+    out of the active prompt without summarising them away. The retrieval tools
+    let the model fetch exact old entries instead of relying on a paraphrase.
+    """
+    return (
+        "CONTINUOUS MEMORY MODE: Every message is kept in an append-only "
+        "session log. When the active transcript would exceed the context "
+        "budget, older turns are paged out and replaced by a checkpoint rather "
+        "than summarized. Use memory_search(query) to find old decisions, "
+        "commands, file contents or errors, memory_read(entry_id, offset, "
+        "max_chars) to read an entry in full, and memory_tail(limit) for the "
+        "newest entries. The current plan and in-flight turn stay in the "
+        "active prompt; retrieve older details only when needed."
     )
 
 
@@ -325,7 +356,7 @@ Conversation:
     return prompt.strip()
 
 
-def plan_prompt(messages, current_instruction):
+def plan_prompt(messages, current_instruction, max_tokens=None):
     """Build a single-message prompt that asks the model to *author* a plan.
 
     Like :func:`compaction_prompt`, this is a plain, tool-free request sent to
@@ -342,8 +373,11 @@ def plan_prompt(messages, current_instruction):
     # .get() (not msg['content']) for the same reason as compaction_prompt: a
     # tool-call-only assistant turn has no content key, and a KeyError here
     # would silently drop plan-mode authoring for the rest of the session.
-    conversation = "\n".join(
-        [f"{msg.get('role', '?')}: {media.content_text(msg.get('content'))}" for msg in messages])
+    if max_tokens:
+        conversation = _bounded_conversation(messages, max_tokens)
+    else:
+        conversation = "\n".join(
+            [f"{msg.get('role', '?')}: {media.content_text(msg.get('content'))}" for msg in messages])
     prompt = f"""
 You are planning how to complete the current user instruction. Using the
 full conversation so far, author a concrete, step-by-step plan for accomplishing
@@ -388,7 +422,7 @@ completion as evidence.
 """.strip()
 
 
-def plan_review_prompt(messages, goal, strict=False):
+def plan_review_prompt(messages, goal, strict=False, evidence="", max_tokens=None):
     """Build the completion-review prompt the loop sends once the work for a
     request looks finished (no further tool calls predicted).
 
@@ -410,12 +444,29 @@ def plan_review_prompt(messages, goal, strict=False):
     ``messages`` is the full conversation list (used to see what was done);
     ``goal`` is the current user instruction, used as the bar to judge against.
     ``strict`` adds the evidence checklist used by ``--strict-verify``.
+
+    The fixed instructions, goal and (append-only) conversation come before the
+    volatile evidence block, so repeated review calls share a vLLM prefix cache.
     """
     # .get(): a tool-call-only assistant turn has content None / no key (see
     # compaction_prompt); indexing it here would abort the review.
-    conversation = "\n".join(
-        [f"{msg.get('role', '?')}: {media.content_text(msg.get('content'))}" for msg in messages])
+    if max_tokens:
+        conversation = _bounded_conversation(messages, max_tokens)
+    else:
+        conversation = "\n".join(
+            [f"{msg.get('role', '?')}: {media.content_text(msg.get('content'))}" for msg in messages])
     strict_rules = f"\n{_strict_verification_rules()}\n" if strict else ""
+    evidence_text = str(evidence or "").strip()
+    evidence_rule = ""
+    evidence_block = ""
+    if evidence_text:
+        evidence_rule = (
+            "Use TOOL EVIDENCE as ground truth. If the evidence shows a failed "
+            "test or missing artefact, or the only support for completion is "
+            "the assistant's own claim, mark the plan unfinished.\n")
+        evidence_block = (
+            "\nTOOL EVIDENCE (ground truth; prefer this over the assistant's claims):\n"
+            + evidence_text + "\n")
     prompt = f"""
 You are reviewing the current plan now that you have (apparently) finished
 acting. Using the full conversation so far, decide which tasks of the plan are
@@ -431,19 +482,19 @@ else:
   list of the tasks still outstanding.
 
 Do not take any action yourself -- only report the plan state.
-
-Be concise in your analysis.
+{evidence_rule}Be concise in your analysis.
 
 Current goal:
 {goal}
 
 Conversation so far:
 {conversation}
+{evidence_block}
 """
     return prompt.strip()
 
 
-def plan_verify_prompt(messages, goal, strict=False, plan_document=""):
+def plan_verify_prompt(messages, goal, strict=False, plan_document="", evidence="", max_tokens=None):
     """Build the machine-readable completion check for ``plan-verify2``.
 
     Like :func:`plan_review_prompt`, this is a tool-free request sent by the
@@ -460,11 +511,27 @@ def plan_verify_prompt(messages, goal, strict=False, plan_document=""):
     regular expression instead of a second model step.
 
     ``messages`` is the full conversation; ``goal`` is the instruction the plan
-    must satisfy.
+    must satisfy. Volatile evidence/plan blocks are placed last so repeated
+    verification calls can reuse the cached conversation prefix.
     """
-    conversation = "\n".join(
-        [f"{msg.get('role', '?')}: {media.content_text(msg.get('content'))}" for msg in messages])
+    if max_tokens:
+        conversation = _bounded_conversation(messages, max_tokens)
+    else:
+        conversation = "\n".join(
+            [f"{msg.get('role', '?')}: {media.content_text(msg.get('content'))}" for msg in messages])
     strict_rules = f"\n{_strict_verification_rules()}\n" if strict else ""
+    evidence_text = str(evidence or "").strip()
+    evidence_rule = ""
+    evidence_block = ""
+    if evidence_text:
+        evidence_rule = (
+            "- Treat TOOL EVIDENCE as ground truth. Do not award DONE on the "
+            "assistant's claim alone. If a verification command failed, a "
+            "required artefact is missing, or a required check was never run, "
+            "use STATUS: INCOMPLETE.\n")
+        evidence_block = (
+            "\nTOOL EVIDENCE (ground truth; prefer this over the assistant's claims):\n"
+            + evidence_text + "\n")
     plan_block = ""
     if str(plan_document or "").strip():
         plan_block = (
@@ -481,19 +548,20 @@ Rules:
 - INCOMPLETE when required work is missing, failed, unverified, or the goal is
   not fully met yet.
 - IN PROGRESS when work is actively underway and the goal is not finished.
-- Do not call tools and do not take any action. Only report the verdict.
+{evidence_rule}- Do not call tools and do not take any action. Only report the verdict.
 - Put your short reasoning first, then end with exactly one final line in one
   of these three forms (the final line must contain the verdict and nothing
   else):
   STATUS: DONE
   STATUS: INCOMPLETE
   STATUS: IN PROGRESS
-{strict_rules}{plan_block}
+{strict_rules}
 Current goal:
 {goal}
 
 Conversation so far:
 {conversation}
+{plan_block}{evidence_block}
 """
     return prompt.strip()
 

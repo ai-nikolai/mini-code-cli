@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from mini_code_cli import tools
+from mini_code_cli import persistence, tools
 
 
 class ToolTestCase(unittest.TestCase):
@@ -284,7 +284,8 @@ class ShellOutputCapTest(ToolTestCase):
         result = tools.run_shell_command("echo hello", cwd=self.directory)
         self.assertIn("hello", result)
         self.assertFalse(os.path.exists(
-            os.path.join(self.directory, ".mini", "tool-output")))
+            os.path.join(self.directory, persistence.SESSION_DIRNAME,
+                         "tool-output")))
 
     def test_large_output_is_capped_and_saved_in_full(self):
         size = tools.DEFAULT_MAX_SHELL_OUTPUT_CHARS * 2
@@ -295,7 +296,8 @@ class ShellOutputCapTest(ToolTestCase):
         self.assertIn("truncated", result)
         self.assertIn("full output saved to", result)
 
-        directory = os.path.join(self.directory, ".mini", "tool-output")
+        directory = os.path.join(self.directory, persistence.SESSION_DIRNAME,
+                                 "tool-output")
         files = os.listdir(directory)
         self.assertEqual(len(files), 1)
         path = os.path.join(directory, files[0])

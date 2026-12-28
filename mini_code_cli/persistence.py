@@ -47,12 +47,78 @@ from .utils import coerce_usage_int
 # directory / path helpers
 # ---------------------------------------------------------------------------
 
+#: The unprefixed defaults, kept so :func:`apply_session_namespace` can always
+#: be re-applied (or cleared) from the canonical names.
+_BASE_SESSION_DIRNAME = SESSION_DIRNAME
+_BASE_CACHE_LOCATION = DEFAULT_CACHE_LOCATION
+
+
+def _clean_session_namespace(namespace):
+    """Lowercase ``namespace`` and keep only ``[a-z0-9-]`` ('' means none)."""
+    text = str(namespace or "").strip().lower()
+    cleaned = "".join(ch for ch in text if ch.isalnum() or ch == "-")
+    return cleaned.strip("-")
+
+
+def apply_session_namespace(namespace):
+    """Scope this process's session storage with ``namespace`` ('' = defaults).
+
+    ``--session-namespace bench`` moves the per-project directory to
+    ``<allowed-dir>/.mini-bench`` (resume pointer, skills, shell-output) and the
+    session cache to ``~/.cache/mini-bench/sessions``, so benchmark/dev runs
+    never share a resume pointer, a skills folder or the session list with the
+    live session.  Returns the effective ``.mini`` directory name.
+    """
+    global SESSION_DIRNAME, DEFAULT_CACHE_LOCATION
+    name = _clean_session_namespace(namespace)
+    suffix = f"-{name}" if name else ""
+    SESSION_DIRNAME = _BASE_SESSION_DIRNAME + suffix
+    DEFAULT_CACHE_LOCATION = os.path.expanduser(
+        f"~/.cache/mini{suffix}/sessions/")
+    return SESSION_DIRNAME
+
+
 def history_dir(cache_dir, session_name=""):
     """Return (creating it if needed) this session's on-disk history folder."""
     cache_dir = cache_dir or DEFAULT_CACHE_LOCATION
     os.makedirs(cache_dir, exist_ok=True)
     os.makedirs(os.path.join(cache_dir, session_name), exist_ok=True)
     return os.path.join(cache_dir, session_name)
+
+
+SESSION_SCAN_SKIP = frozenset({
+    "event_blobs", "background", "subagents", "workspaces",
+})
+
+
+def iter_session_dirs(cache_dir=None, max_depth=2):
+    """Yield restorable session directories under the cache dir.
+
+    Ordinary sessions live directly at ``<cache>/<session-id>``. Host-scoped
+    exports may live under ``<cache>/hosts/<host-id>/<session-id>``; recursion
+    is limited and known non-session folders are skipped.
+    """
+    root = os.path.abspath(os.path.expanduser(
+        cache_dir or DEFAULT_CACHE_LOCATION))
+    if not os.path.isdir(root):
+        return
+    def walk(directory, depth):
+        try:
+            names = sorted(os.listdir(directory))
+        except OSError:
+            return
+        for name in names:
+            if name.startswith(".") or name in SESSION_SCAN_SKIP:
+                continue
+            path = os.path.join(directory, name)
+            if not os.path.isdir(path):
+                continue
+            if os.path.isfile(os.path.join(path, "summary_history.json")):
+                yield path
+                continue
+            if depth < max_depth:
+                yield from walk(path, depth + 1)
+    yield from walk(root, 0)
 
 
 def resolve_session_dir(restore_session, cache_dir=None):
@@ -88,9 +154,14 @@ def resolve_session_dir(restore_session, cache_dir=None):
     if cache_dir:
         # A bare session id: look for it inside the cache dir. Only accept it
         # when it resolves to something real, so a typo'd path stays a typo.
-        under_cache = os.path.join(cache_dir, candidate)
+        expanded_cache = os.path.expanduser(str(cache_dir))
+        under_cache = os.path.join(expanded_cache, candidate)
         if os.path.isdir(under_cache):
             return under_cache
+        # Also find sessions under host-scoped subfolders (hosts/<host>/<id>).
+        for directory in iter_session_dirs(expanded_cache):
+            if os.path.basename(os.path.normpath(directory)) == candidate:
+                return directory
     return candidate
 
 
@@ -120,6 +191,31 @@ def generate_unique_id():
 # suite can point it somewhere of its own -- tests use ``.mini_tests`` so a test
 # run can never write into a real ``.mini`` (the user's skills + resume pointer).
 LAST_SESSION_FILENAME = "last_session.json"
+SESSION_INFO_FILENAME = "session_info.json"
+
+
+def write_session_info(session):
+    """Write the session metadata sidecar for all sessions (CLI + protocol)."""
+    try:
+        path = os.path.join(session.session_dir, SESSION_INFO_FILENAME)
+        payload = {
+            "session_id": getattr(session, "unique_id", "") or "",
+            "allowed_dir": getattr(session, "allowed_dir", "") or "",
+            "model": getattr(session, "model", "") or "",
+            "server_url": getattr(session, "server_url", "") or "",
+            "updated_at": time.time(),
+        }
+        tmp = path + f".tmp-{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2, ensure_ascii=False)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+        return path
+    except OSError:
+        return None
 
 
 def pointer_dir(allowed_dir):
