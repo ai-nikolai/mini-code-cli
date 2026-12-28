@@ -63,6 +63,9 @@ Every message is a JSON object with a `type` field.
 | `sessions.list` | — | `result.sessions` under the configured cache dir. |
 | `plan.get` / `todo.get` / `background.list` / `context.get` | — | Current values. |
 | `history.list` | — | Recorder rows. |
+| `queue.list` | — | `result.queued`: prompts still waiting behind the running turn, oldest first (`[{id, text}]`). Answered immediately, including mid-turn. |
+| `queue.reorder` | `ids` array | Reorder those prompts to the given ids. Named prompts come first in that order, unnamed ones keep their relative order after them; queued commands keep their positions. Returns `result.ids`. |
+| `queue.cancel` | `prompt_id` | Drop one queued prompt before it runs. Returns `result.cancelled` and the remaining `result.queued`. |
 | `reset` | `turn` | Rewind to a recorded turn. |
 | `expand` | `index` | Most recent tool call detail event. |
 | `quit` | — | Graceful shutdown after persisting the session. |

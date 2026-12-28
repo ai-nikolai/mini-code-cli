@@ -81,7 +81,78 @@ IMMEDIATE_READ_COMMANDS = frozenset({
     "history.list",
     "expand",
     "providers.list",
+    # They mutate the inbox, not the session, so they must be answerable while a
+    # turn is running: that is exactly when prompts are waiting in it.
+    "queue.list",
+    "queue.cancel",
+    "queue.reorder",
 })
+
+
+class _Inbox:
+    """The queue of incoming protocol messages.
+
+    ``queue.Queue`` is FIFO-only, but a client that queued several prompts while
+    a turn was running also needs to reorder them and drop one, so the pending
+    messages live in a list guarded by a Condition. Non-prompt messages keep
+    their positions: reordering prompts never moves a queued command.
+    """
+
+    def __init__(self):
+        self._condition = threading.Condition()
+        self._items = []
+
+    def put(self, message):
+        with self._condition:
+            self._items.append(message)
+            self._condition.notify()
+
+    def get(self):
+        with self._condition:
+            while not self._items:
+                self._condition.wait()
+            return self._items.pop(0)
+
+    def queued_prompts(self):
+        with self._condition:
+            return [m for m in self._items if m.get("type") == "prompt"]
+
+    def cancel_prompt(self, prompt_id):
+        key = str(prompt_id or "")
+        if not key:
+            return False
+        with self._condition:
+            keep = [m for m in self._items
+                    if not (m.get("type") == "prompt"
+                            and str(m.get("id")) == key)]
+            removed = len(self._items) != len(keep)
+            self._items = keep
+            return removed
+
+    def reorder_prompts(self, ids):
+        """Reorder the queued prompts to the given ids, in place.
+
+        Prompts named in ``ids`` come first in that order; any prompt the client
+        did not name keeps its relative order after them. Returns the resulting
+        prompt id order.
+        """
+        wanted = [str(i) for i in (ids or [])]
+        with self._condition:
+            prompts = [m for m in self._items if m.get("type") == "prompt"]
+            if not prompts:
+                return []
+            by_id = {str(m.get("id")): m for m in prompts}
+            ordered = []
+            for key in wanted:
+                item = by_id.pop(key, None)
+                if item is not None:
+                    ordered.append(item)
+            ordered.extend(m for m in prompts if str(m.get("id")) in by_id)
+            slots = [index for index, message in enumerate(self._items)
+                     if message.get("type") == "prompt"]
+            for index, message in zip(slots, ordered):
+                self._items[index] = message
+            return [str(m.get("id")) for m in ordered]
 
 
 class TurnCancelled(Exception):
@@ -127,7 +198,7 @@ class ProtocolConsole(ui.Console):
         self._write_lock = threading.Lock()
         self._pending_lock = threading.Lock()
         self._pending = {}
-        self._inbox = queue.Queue()
+        self._inbox = _Inbox()
         self._busy_lock = threading.Lock()
         self._busy = False
         self._closed = False
@@ -203,6 +274,18 @@ class ProtocolConsole(ui.Console):
             handler()
         finally:
             self._pause_active.clear()
+
+    # -- queued prompts ----------------------------------------------------
+
+    def queued_prompts(self):
+        """Prompts waiting in the inbox, oldest first."""
+        return self._inbox.queued_prompts()
+
+    def cancel_queued_prompt(self, prompt_id):
+        return self._inbox.cancel_prompt(prompt_id)
+
+    def reorder_queued_prompts(self, ids):
+        return self._inbox.reorder_prompts(ids)
 
     def set_busy(self, busy):
         with self._busy_lock:
@@ -1204,6 +1287,37 @@ def _make_session(args, console):
                     self.console.expand_tool(message.get("index", 1))
                     self.console.emit_event(
                         {"type": "result", "id": cid, "ok": True})
+                    return True
+                if command == "queue.list":
+                    self.console.emit_event({
+                        "type": "result", "id": cid, "ok": True,
+                        "queued": [
+                            {"id": str(m.get("id") or ""),
+                             "text": str(m.get("text") or "")}
+                            for m in self.console.queued_prompts()],
+                    })
+                    return True
+                if command == "queue.cancel":
+                    target = (message.get("prompt_id") or message.get("target")
+                              or message.get("queue_id"))
+                    cancelled = self.console.cancel_queued_prompt(target)
+                    self.console.emit_event({
+                        "type": "result", "id": cid, "ok": bool(cancelled),
+                        "cancelled": bool(cancelled),
+                        "queued": [
+                            {"id": str(m.get("id") or ""),
+                             "text": str(m.get("text") or "")}
+                            for m in self.console.queued_prompts()],
+                    })
+                    return True
+                if command == "queue.reorder":
+                    ids = message.get("ids")
+                    order = self.console.reorder_queued_prompts(
+                        ids if isinstance(ids, list) else [])
+                    self.console.emit_event({
+                        "type": "result", "id": cid, "ok": True,
+                        "ids": order,
+                    })
                     return True
                 if command == "ping":
                     self.console.emit_event(
