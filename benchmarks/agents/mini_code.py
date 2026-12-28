@@ -98,6 +98,13 @@ class MiniCodeAgent(AgentAdapter):
         # plus the test output, and tool/LLM timeouts long enough that a slow
         # `pytest` is not recorded as a model failure.
         "swe": dict(_SWE),
+        # Cache-preserving prompt shortening without planning: the minimal `swe`
+        # cell plus the per-request 32k prompt budget (stable mode is the
+        # default, so earlier prompts stay byte-identical for the prefix cache).
+        # Isolates prompt cutting from plan mode: compare against `swe`, and the
+        # with-plan cell is `swe-plan-verify2-strict-prompt-cut`.
+        "swe-prompt-cut": dict(
+            _SWE, flags=_SWE["flags"] + ["--prompt-cut-tokens", "32000"]),
         # Two compaction strategies and two planning strategies, each changing
         # exactly one variable relative to `swe`.
         "swe-compaction-predict-files": dict(
