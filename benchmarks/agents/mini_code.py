@@ -111,6 +111,16 @@ class MiniCodeAgent(AgentAdapter):
             _SWE, compaction_strategy="predict-files"),
         "swe-compaction-predict-messages": dict(
             _SWE, compaction_strategy="predict-messages"),
+        # Continuous-memory compaction: no summariser LLM call; old turns page to
+        # an append-only log the model reads back with memory_search /
+        # memory_read / memory_tail. Paired with `swe` and
+        # `swe-plan-verify2-strict` (summarise controls).
+        "swe-continuous-memory": dict(
+            _SWE, compaction_strategy="continuous_memory"),
+        "swe-plan-verify2-strict-continuous-memory": dict(
+            _SWE, flags=_SWE["flags"] + ["--plan", "--strict-verify"],
+            plan_strategy="plan-verify2",
+            compaction_strategy="continuous_memory"),
         "swe-plan": dict(
             _SWE, flags=_SWE["flags"] + ["--plan"],
             plan_strategy="plan-verify-step"),
