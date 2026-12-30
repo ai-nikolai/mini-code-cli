@@ -369,6 +369,20 @@ class SweBenchSuite(Suite):
                 timeout=int(options.get("patch_timeout_sec", 600)),
                 artifacts=(patch_path,),
                 notes=["runs git inside the container; no user input is involved"]))
+
+            # The per-instance checkout and the agent-tools tree are the bulk of
+            # the node-local scratch (hundreds of GB across 300 instances) and
+            # are not needed once model.patch is captured: the grader stages its
+            # own copy from the image. Drop them here, or /tmp fills up mid-run
+            # ("No space left on device" while installing the agent tools).
+            # mini-session/ (the CLI transcript) and model.patch stay.
+            commands.append(PlannedCommand(
+                label=f"swebench: release scratch for {instance_id}",
+                argv=["rm", "-rf",
+                      os.path.join(workdir, "testbed"),
+                      os.path.join(workdir, "agent-tools")],
+                cwd=run_dir, timeout=120,
+                notes=["frees the per-instance host copies after the patch capture"]))
         return commands
 
     @staticmethod
