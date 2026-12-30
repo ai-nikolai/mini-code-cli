@@ -270,6 +270,11 @@ def evaluate(instances, patches_dir, report_path, work_root, sif_cache=None,
             entry = grade(instance, patch_text, log_path)
         except Exception as e:  # noqa: BLE001 - a grading crash is an outcome
             entry = {"resolved": False, "error": f"grading failed: {e}"}
+        # The staged checkout is ~1 GB per instance and is done once the tests
+        # have run; keeping 300 of them fills the node-local scratch. The log,
+        # patch and eval.sh next to it are what the report needs.
+        shutil.rmtree(os.path.join(work_root, instance_id, "testbed"),
+                      ignore_errors=True)
         entry = dict(entry, duration_seconds=round(seconds, 2),
                      patch_bytes=len(patch_text or ""))
         # Grading only means something if the container ran and the patch landed;
