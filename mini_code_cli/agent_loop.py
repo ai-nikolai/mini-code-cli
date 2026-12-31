@@ -337,6 +337,7 @@ def print_help(args, console=None):
         ("/todo", "show the dynamic todo list (/todo clear empties it)"),
         ("/image <path>", "stage an image for the next message (/image clear)"),
         ("/context", "show how the context window is used (tokens + percentages)"),
+        ("/compact", "compact the history now instead of waiting for the budget"),
         ("/background [id]", "show foreground activity + background tasks (or one task's output)"),
         ("/settings", "show/change session settings (number or name)"),
         ("/expand [n]", "show the full detail of the nth most recent tool call"),
@@ -3582,6 +3583,8 @@ class AgentSession:
                              (plan mode only)
           /context           show how the context window is used, by category
                              (tokens and percentages)
+          /compact           compact the history now (same rollover the loop
+                             does when the context window fills)
           /background [id]   show what the loop is doing and the background
                              tasks (or the output of one task)
           /expand [n]        show the full detail of the nth most recent tool
@@ -3621,6 +3624,9 @@ class AgentSession:
         if cmd == "context":
             self._show_context()
             return True
+        if cmd == "compact":
+            self._compact_now()
+            return True
         if cmd == "skills":
             self._show_skills()
             return True
@@ -3644,6 +3650,27 @@ class AgentSession:
             return True
         self.console.note(f"Unknown command {stripped!r}. Try /help.", "warn")
         return True
+
+    def _compact_now(self):
+        """``/compact``: roll the history over now, whatever the budget says.
+
+        Same rollover the loop performs when the context window fills (summary
+        or checkpoint by the active strategy, a fresh history segment, the plan
+        re-injected), just triggered on demand instead of by token pressure.
+        """
+        if len(self.messages) <= 2:
+            self.console.note("Nothing to compact yet.", "info")
+            return
+        before = self._projected_input_tokens()
+        did = self._rollover_history(force=True)
+        if not did:
+            self.console.note("Nothing to compact yet.", "info")
+            return
+        self._persist()
+        after = self._projected_input_tokens()
+        self.console.note(
+            f"Compacted the history: {before:,} -> {after:,} estimated tokens "
+            f"(history_{self.history_index}.json).", "ok")
 
     def _skills_snapshot(self):
         """Return metadata for the skills on disk for this session.
@@ -5195,26 +5222,13 @@ class AgentSession:
 
     # -- single LLM turn ---------------------------------------------------
 
-    def _step(self, keep_final_response=True):
-        """Run a single LLM turn: call the model, render its text, run its tool
-        calls. Returns True if the LLM made tool calls and we're in auto-mode,
-        signalling the loop to continue without asking the user.
+    def _rollover_history(self, force=False):
+        """Compact the history if the budget says so (or always, with ``force``).
 
-        ``keep_final_response=False`` is the ``plan-verify`` strategy's final
-        check: a step that makes no tool calls is still shown to the user, but
-        is not appended to the transcript (and not recorded). A step that does
-        call tools is kept normally.
+        ``force`` is what ``/compact`` uses: the same rollover, the same
+        bookkeeping, just without waiting for the token budget to trip.
+        Returns True when a rollover happened.
         """
-        # Ensure no interrupted tool call can reach the model server.
-        if self._repair_dangling_tool_calls():
-            self.console.note(
-                "Repaired an interrupted tool call in history.", "warn")
-        # Safe boundary: a protocol client may pause the turn here so it can
-        # apply settings changes before the next model call.
-        self.console.pause_point()
-        # Keep long sessions within the model's context window. Compaction
-        # rolls the session over to a fresh history segment (history_index + 1)
-        # and returns that bump so the recorder can stay flat across it.
         segment_before = dict(self.token_stats)
         # Flush newly appended messages (user input, loop injections, the
         # in-flight tool exchange) to continuous memory before any rollover
@@ -5224,12 +5238,13 @@ class AgentSession:
         # disk as it is being closed (see below), because nothing else writes it.
         closing_messages = self.messages
         projected = self._projected_input_tokens()
+        token_limit = 1 if force else self.compaction_budget.token_limit
         self.messages, did_compact, new_index = maybe_compact(
             self.messages, self.server_url, self.model, self.api_key,
             self.args.llm_timeout, self.token_stats, self.history_index,
-            token_limit=self.compaction_budget.token_limit,
+            token_limit=token_limit,
             reserved_output_tokens=self.compaction_budget.reserved_output_tokens,
-            current_tokens=projected,
+            current_tokens=None if force else projected,
             plan_hook=self._handle_compaction if self.plan_mode else None,
             console=self.console,
             preserve=self._persistent_messages,
@@ -5294,6 +5309,30 @@ class AgentSession:
                     f"({plural(len(closing_messages), 'message')}) compacted into a "
                     f"summary; history_{self.history_index}.json started",
                     self.messages)
+
+        return did_compact
+
+    def _step(self, keep_final_response=True):
+        """Run a single LLM turn: call the model, render its text, run its tool
+        calls. Returns True if the LLM made tool calls and we're in auto-mode,
+        signalling the loop to continue without asking the user.
+
+        ``keep_final_response=False`` is the ``plan-verify`` strategy's final
+        check: a step that makes no tool calls is still shown to the user, but
+        is not appended to the transcript (and not recorded). A step that does
+        call tools is kept normally.
+        """
+        # Ensure no interrupted tool call can reach the model server.
+        if self._repair_dangling_tool_calls():
+            self.console.note(
+                "Repaired an interrupted tool call in history.", "warn")
+        # Safe boundary: a protocol client may pause the turn here so it can
+        # apply settings changes before the next model call.
+        self.console.pause_point()
+        # Keep long sessions within the model's context window. Compaction
+        # rolls the session over to a fresh history segment (history_index + 1)
+        # and returns that bump so the recorder can stay flat across it.
+        self._rollover_history()
 
         # Show a "… thinking" spinner while the LLM works (in-place, non-scrolling;
         # a no-op on non-TTY / ASCII output). Stopped right after the call returns.
