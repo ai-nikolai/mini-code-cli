@@ -3646,9 +3646,13 @@ class AgentSession:
         return True
 
     def _skills_snapshot(self):
-        """Return metadata for the skills available to this session."""
-        if not getattr(self, "enable_skills", False):
-            return []
+        """Return metadata for the skills on disk for this session.
+
+        Always scanned, even when --skills is off: a skill the agent (or the
+        user) wrote is real state and a client should be able to show it. The
+        flag decides whether the agent may *use* skills, not whether they are
+        visible.
+        """
         try:
             return skills.available_skills(self.allowed_dir)
         except Exception:
