@@ -881,7 +881,7 @@ SESSION_INFO_FILENAME = "session_info.json"
 
 
 def _write_session_info(session):
-    """Record session metadata SuperAgent needs (e.g. the allowed dir)."""
+    """Record session metadata MoonOceans Agent needs (e.g. the allowed dir)."""
     from .persistence import write_session_info
     return write_session_info(session)
 

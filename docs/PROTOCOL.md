@@ -10,7 +10,7 @@ works over a local pipe or `ssh -T host mini-code --protocol`.
 * **stderr**: diagnostics only.
 
 The transport is deliberately dumb — the session runs on the host that owns the
-working tree, and a frontend (such as SuperAgent) can be a thin local hub.
+working tree, and a frontend (such as MoonOceans Agent) can be a thin local hub.
 
 ## Starting a session
 

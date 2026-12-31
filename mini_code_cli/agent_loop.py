@@ -221,7 +221,7 @@ def parse_args():
                         choices=("auto", "on", "off"),
                         help="Fixed-screen TUI: auto (default; only on a known TTY), on, or off. Includes history, scrolling, colours and Shift+Enter multiline input.")
     parser.add_argument("--protocol", action="store_true",
-                        help="Run the headless NDJSON protocol on stdin/stdout (used by SuperAgent and other frontends).")
+                        help="Run the headless NDJSON protocol on stdin/stdout (used by MoonOceans Agent and other frontends).")
     parser.add_argument("--list-sessions", action="store_true",
                         help="Print a JSON list of stored sessions for --cache-dir and exit.")
     parser.add_argument("--tools-dir", action="append", default=None,
@@ -914,7 +914,7 @@ def _stamp_message(message):
     """Record when a message entered the transcript.
 
     Persisted with the message, so a resumed session (and any client reading
-    the exported transcript, e.g. SuperAgent over SSH) can show when each turn
+    the exported transcript, e.g. MoonOceans Agent over SSH) can show when each turn
     happened. Never sent to the model: ``utils`` drops it when building the
     request payload.
     """
