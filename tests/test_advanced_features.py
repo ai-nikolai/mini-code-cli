@@ -147,11 +147,15 @@ class SkillsListingTest(_AdvancedCase):
         self.assertIn("Does demo things.", output)
         self.assertIn("helper", output)
 
-    def test_available_skills_empty_when_disabled(self):
+    def test_available_skills_listed_even_when_disabled(self):
+        # The flag decides whether the agent may *use* skills, not whether they
+        # are visible: a skill on disk is real session state and a client (the
+        # MoonOceans Agent drawer) has to be able to show it.
         from mini_code_cli import skills as skills_mod
         skills_mod.create_skill(self.workdir, "demo", "Does demo things.")
         session = self.new_session()
-        self.assertEqual(session._skills_snapshot(), [])
+        names = [item["name"] for item in session._skills_snapshot()]
+        self.assertEqual(names, ["demo"])
         session._handle_command("/skills")
         self.assertIn("Skills are disabled", self.output())
 
