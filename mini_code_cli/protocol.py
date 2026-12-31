@@ -81,8 +81,13 @@ IMMEDIATE_READ_COMMANDS = frozenset({
     "history.list",
     "expand",
     "providers.list",
-    # They mutate the inbox, not the session, so they must be answerable while a
-    # turn is running: that is exactly when prompts are waiting in it.
+})
+
+#: Commands that only touch the inbox (never session state), so they are answered
+#: at once in every state - including the gap between a prompt being read and its
+#: turn setting busy. Queueing them there would park them behind the whole turn,
+#: which made "cancel this queued message" time out while the agent was thinking.
+ALWAYS_IMMEDIATE_COMMANDS = frozenset({
     "queue.list",
     "queue.cancel",
     "queue.reorder",
@@ -353,6 +358,12 @@ class ProtocolConsole(ui.Console):
                                 "type": "result", "id": cid, "ok": True,
                                 "state": "running",
                             })
+                    elif (command in ALWAYS_IMMEDIATE_COMMANDS
+                          and self._command_handler is not None):
+                        threading.Thread(
+                            target=self._run_immediate_command,
+                            args=(self._command_handler, message),
+                            daemon=True).start()
                     elif (command in IMMEDIATE_READ_COMMANDS
                           and self.is_busy() and not self.is_paused()
                           and self._command_handler is not None):
